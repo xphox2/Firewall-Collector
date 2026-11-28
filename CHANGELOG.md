@@ -38,6 +38,11 @@
   confirms a channel open, never answers the PTY request, or stalls the
   handshake; the previous code fails every one of these leak tests.
 
+### Security
+- **Go toolchain bumped to 1.26.11** (`go.mod`) for the standard-library
+  `net/http` advisory GO-2026-6859, which `govulncheck` reports as reachable
+  from the collector. Fixed in Go 1.26.11.
+
 ### Changed
 - **FortiGate SSH diagnostic failures are now logged.** Interface, sensor,
   license, performance, VPN and process-top failures were silently skipped.
