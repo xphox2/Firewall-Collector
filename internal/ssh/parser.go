@@ -100,7 +100,12 @@ type VPNPhase2Info struct {
 	RemoteSubnet string
 }
 
-var processTopRegex = regexp.MustCompile(`^\s*(\S+)\s+(\d+)\s+(\S)\s+(\d+\.?\d*)\s+(\d+\.?\d*)\s+(\d+)`)
+// processTopRegex matches one `diagnose sys top` row: name, PID, state, CPU%,
+// memory%, and the trailing column. FortiOS may print a scheduling-priority
+// flag after the state letter — `S <` (high priority, e.g. hasync, hatalk) or
+// `S N` (low priority) — which used to make the whole row fail to match, so
+// those processes were silently dropped. The flag is accepted and ignored.
+var processTopRegex = regexp.MustCompile(`^\s*(\S+)\s+(\d+)\s+(\S)(?:\s*[<N])?\s+(\d+\.?\d*)\s+(\d+\.?\d*)\s+(\d+)`)
 
 func ParseProcessTop(output string) []ProcessInfo {
 	var processes []ProcessInfo
@@ -137,7 +142,9 @@ func ParseProcessTop(output string) []ProcessInfo {
 		matches := processTopRegex.FindStringSubmatch(line)
 		if len(matches) >= 6 {
 			name := matches[1]
-			if name == "process" || name == "CPU" || name == "MEM" || name == "node" {
+			// Not "node": that is a real FortiOS daemon (the Node.js process,
+			// ~2% of memory on a VM), not a header word.
+			if name == "process" || name == "CPU" || name == "MEM" {
 				continue
 			}
 

@@ -653,3 +653,77 @@ func TestParseFreeBSDBridgeFDB(t *testing.T) {
 		t.Errorf("no-Vlan-column row wrong: %+v", got[2])
 	}
 }
+
+// Real `diagnose sys top 1 20 1` capture (FortiOS 7.6.8, hostname neutralised),
+// as GetProcessTop returns it after cleanOutput. Rows with a scheduling-priority
+// flag after the state letter ("S <") were dropped, and so was the real "node"
+// daemon (filtered as if it were a header word): 17 of 20 parsed.
+func TestParseProcessTop_RealCapture_PriorityFlag(t *testing.T) {
+	output := cleanOutput(`FGT-TEST # 11:57:47 AM up 0 days, 1 hours and 33 minutes
+3U, 0N, 0S, 97I, 0WA, 0HI, 0SI, 0ST; 3882T, 2526F
+          httpsd     4755      S       5.0     1.1    1
+          hasync     2119      S <     0.5     2.2    0
+            node     2108      S       0.5     2.0    0
+           snmpd     2116      S       0.5     1.0    1
+          hatalk     2118      S <     0.5     0.9    0
+          fcnacd     2151      S       0.5     0.8    0
+       ipshelper     2101      S       0.0     2.3    0
+         cmdbsvr     2019      S       0.0     2.0    0
+             wad     2199      S       0.0     1.7    1
+             wad     2196      S       0.0     1.5    0
+          cw_acd     2137      S       0.0     1.4    1
+             wad     2197      S       0.0     1.3    0
+ initXXXXXXXXXXX        1      S       0.0     1.2    0
+            csfd     2345      S       0.0     1.2    1
+       forticron     2098      S       0.0     1.2    0
+             wad     2178      S       0.0     1.2    0
+          httpsd     4747      S       0.0     1.1    1
+             wad     2179      S       0.0     1.1    1
+             wad     2181      S       0.0     1.1    0
+         miglogd     2223      S       0.0     1.1    1
+
+FGT-TEST #`)
+	procs := ParseProcessTop(output)
+	if len(procs) != 20 {
+		t.Fatalf("parsed %d processes, want all 20", len(procs))
+	}
+	byPID := map[int]ProcessInfo{}
+	for _, p := range procs {
+		byPID[p.PID] = p
+	}
+	hasync, ok := byPID[2119]
+	if !ok {
+		t.Fatal("hasync (S <) missing")
+	}
+	if hasync.Name != "hasync" || hasync.CPU != 0.5 || hasync.Memory != 2.2 || hasync.Command != "hasync (S)" {
+		t.Errorf("hasync = %+v, want name hasync, CPU 0.5, Memory 2.2, Command \"hasync (S)\"", hasync)
+	}
+	if _, ok := byPID[2118]; !ok {
+		t.Error("hatalk (S <) missing")
+	}
+	if p, ok := byPID[2108]; !ok || p.Name != "node" {
+		t.Error("node daemon (PID 2108) missing")
+	}
+}
+
+// The low-priority flag ("S N"), and either flag written without the space.
+func TestParseProcessTop_PriorityFlagVariants(t *testing.T) {
+	output := `Run Time:  1 day
+lowprio           1001  S N   0.2    0.4    0
+packed            1002  S<    0.3    0.5    1
+plain             1003  R     1.0    0.6    0`
+	procs := ParseProcessTop(output)
+	if len(procs) != 3 {
+		t.Fatalf("parsed %d processes, want 3: %+v", len(procs), procs)
+	}
+	want := []struct {
+		name  string
+		state string
+		cpu   float64
+	}{{"lowprio", "S", 0.2}, {"packed", "S", 0.3}, {"plain", "R", 1.0}}
+	for i, w := range want {
+		if procs[i].Name != w.name || procs[i].Command != w.name+" ("+w.state+")" || procs[i].CPU != w.cpu {
+			t.Errorf("procs[%d] = %+v, want %s state %s CPU %v", i, procs[i], w.name, w.state, w.cpu)
+		}
+	}
+}

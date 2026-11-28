@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.53 - 2026-11-28
+
+### Fixed
+- **FortiGate process snapshots no longer drop processes.** `ParseProcessTop`
+  lost two kinds of row from `diagnose sys top`, so the server's process list
+  for a FortiGate was quietly incomplete (17 of 20 rows on a FortiOS 7.6.8
+  capture):
+  - rows with a scheduling-priority flag after the state letter — `S <` for
+    high priority (e.g. `hasync`, `hatalk`, the HA daemons) or `S N` for low
+    priority — failed the row regex. The flag is now accepted and ignored; the
+    reported state (`hasync (S)`) is unchanged in format.
+  - the real `node` daemon (FortiOS's Node.js process, about 2% of memory on a
+    VM) was filtered out as if it were a header word. A real header can never
+    match the row regex, so `node` is no longer filtered.
+
+  New tests use the real capture plus the `S N`, `S<` and plain-state forms;
+  the previous parser fails both.
+
 ## 1.3.52 - 2026-11-28
 
 ### Fixed
