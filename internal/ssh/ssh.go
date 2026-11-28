@@ -17,6 +17,13 @@ var (
 	promptRegex         = regexp.MustCompile(`^(FW-|FGT-|FG-).*\s[\$#]\s*$`)
 	promptWithVDOMRegex = regexp.MustCompile(`^(FW-|FGT-|FG-).*\((global|root)\)\s*[\$#]\s*$`)
 	commandTimeout      = 10 * time.Minute
+	// dialTimeout bounds the TCP connect; handshakeTimeout bounds the whole
+	// SSH handshake + authentication that follows it. ssh.ClientConfig.Timeout
+	// only covers the TCP connect, so without an explicit deadline a device that
+	// accepts the socket but stalls the handshake would hold the connection open
+	// forever. Vars so tests can shorten them.
+	dialTimeout      = 30 * time.Second
+	handshakeTimeout = 60 * time.Second
 )
 
 type FortiGateClient struct {
@@ -90,14 +97,23 @@ func dialSSH(host string, port int, username, password, keyFile, keyPassphrase s
 			observedHostKey = ssh.FingerprintSHA256(key)
 			return nil
 		},
-		Timeout: 30 * time.Second,
+		Timeout: dialTimeout,
 	}
-	addr := fmt.Sprintf("%s:%d", host, port)
-	client, err := ssh.Dial("tcp", addr, config)
+	addr := net.JoinHostPort(host, fmt.Sprint(port))
+	conn, err := (&net.Dialer{Timeout: dialTimeout, KeepAlive: 15 * time.Second}).Dial("tcp", addr)
 	if err != nil {
+		return nil, "", fmt.Errorf("ssh dial failed: %w", err)
+	}
+	// Deadline the handshake + auth, then clear it: per-command timeouts are
+	// enforced by runCommandRaw, which closes this connection on expiry.
+	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	if err != nil {
+		conn.Close()
 		return nil, observedHostKey, fmt.Errorf("ssh dial failed: %w", err)
 	}
-	return client, observedHostKey, nil
+	_ = conn.SetDeadline(time.Time{})
+	return ssh.NewClient(sshConn, chans, reqs), observedHostKey, nil
 }
 
 func sshAuthMethods(host, password, keyFile, keyPassphrase string) ([]ssh.AuthMethod, error) {
@@ -181,12 +197,45 @@ func (c *FortiGateClient) executeRaw(command string, requestPty bool, timeout ti
 }
 
 // runCommandRaw runs a single command over a fresh SSH session and returns the
-// unfiltered combined output. A watchdog closes the session if the command
-// exceeds timeout. Shared by every vendor SSH client in this package.
+// unfiltered combined output. Shared by every vendor SSH client in this package.
+//
+// The timeout covers the WHOLE exchange — opening the channel, the PTY request
+// and the command itself — and on expiry it closes the entire SSH connection,
+// not just the channel. Closing only the channel is not enough: a device whose
+// CLI process is stuck (an interactive command waiting for input, a pager, a
+// command that never ends) keeps that process alive after the channel close,
+// and may never confirm the next channel open, so the following NewSession
+// would block forever with the TCP connection — and the device's
+// admin-session slot — held open. FortiOS releases the slot and kills the CLI
+// process only when the TCP connection goes away. After a timeout the client
+// is unusable; later commands fail fast and the caller's Close is a no-op.
 func runCommandRaw(client *ssh.Client, command string, requestPty bool, timeout time.Duration) (string, error) {
+	type result struct {
+		out []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := runSession(client, command, requestPty)
+		done <- result{out, err}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	select {
+	case r := <-done:
+		return string(r.out), r.err
+	case <-ctx.Done():
+		client.Close() // unblocks runSession; the device sees the TCP close
+		return "", fmt.Errorf("command timed out after %v (connection closed): %s", timeout, command)
+	}
+}
+
+func runSession(client *ssh.Client, command string, requestPty bool) ([]byte, error) {
 	session, err := client.NewSession()
 	if err != nil {
-		return "", fmt.Errorf("new session failed: %w", err)
+		return nil, fmt.Errorf("new session failed: %w", err)
 	}
 	defer session.Close()
 
@@ -197,41 +246,15 @@ func runCommandRaw(client *ssh.Client, command string, requestPty bool, timeout 
 			ssh.TTY_OP_OSPEED: 14400,
 		}
 		if err := session.RequestPty("xterm", 80, 200, modes); err != nil {
-			return "", fmt.Errorf("request pty failed: %w", err)
+			return nil, fmt.Errorf("request pty failed: %w", err)
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	done := make(chan struct{})
-	stopChan := make(chan struct{})
-	var output []byte
-	var execErr error
-
-	go func() {
-		output, execErr = session.CombinedOutput(command)
-		close(done)
-	}()
-
-	go func() {
-		select {
-		case <-ctx.Done():
-			session.Close()
-		case <-stopChan:
-		}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return "", fmt.Errorf("command timed out after %v: %s", timeout, command)
-	case <-done:
-		close(stopChan)
-		if execErr != nil {
-			return string(output), fmt.Errorf("execute failed: %w", execErr)
-		}
-		return string(output), nil
+	out, err := session.CombinedOutput(command)
+	if err != nil {
+		return out, fmt.Errorf("execute failed: %w", err)
 	}
+	return out, nil
 }
 
 func cleanOutput(output string) string {
@@ -340,8 +363,20 @@ func trimToConfigHeader(out string) string {
 	return out
 }
 
+// processTopCommand is `diagnose sys top <delay> <max_lines> <iterations>`.
+// The bare `diagnose sys top` is interactive: it refreshes until `q` is typed
+// and never ends on a non-interactive channel. It used to burn the full
+// 10-minute command timeout every poll, and the CLI process it started stayed
+// alive on the FortiGate afterwards, holding an admin-session slot. One
+// iteration of the default 20 lines returns a single snapshot and exits.
+const processTopCommand = "diagnose sys top 1 20 1"
+
+// processTopTimeout bounds GetProcessTop well below commandTimeout: one
+// iteration finishes in about a second, so anything slower is a hang.
+const processTopTimeout = 60 * time.Second
+
 func (c *FortiGateClient) GetProcessTop() (string, error) {
-	return c.Execute("diagnose sys top")
+	return c.executeWith(processTopCommand, false, processTopTimeout)
 }
 
 func (c *FortiGateClient) GetInterfaceList() (string, error) {

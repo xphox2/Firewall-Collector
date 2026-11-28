@@ -47,7 +47,7 @@ var (
 	lastHeartbeat   time.Time
 )
 
-const version = "1.3.51"
+const version = "1.3.52"
 
 // deviceSNMP is the subset of *snmp.SNMPClient that pollDevice uses. Declaring
 // it as an interface lets tests inject a fake client in place of a live SNMP
@@ -1089,11 +1089,6 @@ func (c *Collector) sshPollDevice(dev relay.DeviceInfo) {
 // fortiGateSSHDiagnostics runs the FortiOS-only SSH telemetry commands (process
 // top, interface errors, sensors, license, performance, VPN status).
 func (c *Collector) fortiGateSSHDiagnostics(dev relay.DeviceInfo, fgt *ssh.FortiGateClient) {
-	processOutput, err := fgt.GetProcessTop()
-	if err == nil {
-		c.sendProcessSnapshot(dev, processOutput)
-	}
-
 	interfaceOutput, err := fgt.GetInterfaceList()
 	if err == nil {
 		c.sendInterfaceErrors(dev, interfaceOutput)
@@ -1139,6 +1134,15 @@ func (c *Collector) fortiGateSSHDiagnostics(dev relay.DeviceInfo, fgt *ssh.Forti
 	// ARP: schema v5 + affirmatively-empty SNMP FDB.
 	if c.sink.TopologySupported() && c.snmpFDBWasEmpty(dev.ID) {
 		c.sendSSHBridgeFDB(dev, fgt, ssh.ParseBridgeList, ssh.ParseBridgeFDB)
+	}
+
+	// Process snapshot runs LAST: it is the only FortiOS command here with an
+	// interactive form (`diagnose sys top`). If a firmware ever ignores the
+	// iteration count, the command times out and the SSH connection is torn
+	// down — running it last means that costs this one snapshot, not every
+	// diagnostic queued behind it.
+	if processOutput, err := fgt.GetProcessTop(); err == nil {
+		c.sendProcessSnapshot(dev, processOutput)
 	}
 }
 

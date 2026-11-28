@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.3.52 - 2026-11-28
+
+### Fixed
+- **SSH polling no longer leaks FortiGate admin sessions.** Every SSH poll
+  left one CLI process behind on the FortiGate. Each one held a slot in the
+  admin-session table (100 slots by default) and about 40 MB of RAM. At the
+  default 15-minute interval the table filled in about 25 hours, and then the
+  firewall refused *every* login: GUI, SSH and console. Three defects caused it:
+  - `diagnose sys top` was sent in its interactive form, which refreshes until
+    `q` is typed and never ends on a non-interactive channel. Every poll burned
+    the full 10-minute command timeout on it. `GetProcessTop` now sends the
+    single-iteration form (`diagnose sys top 1 20 1`) with a 60-second budget,
+    and it runs last in the FortiGate diagnostics, so a firmware that ignored
+    the iteration count would cost only that one snapshot.
+  - A command timeout closed only the SSH *channel*. FortiOS keeps a busy CLI
+    process alive after a channel close, so the slot stayed held. A timeout now
+    closes the whole TCP connection, which is what makes FortiOS end the CLI
+    process and release the slot. Later commands on that client fail fast.
+  - Opening the channel and requesting the PTY happened *before* the timeout
+    watchdog started, and the SSH handshake had no deadline at all
+    (`ssh.ClientConfig.Timeout` covers only the TCP connect). A device that
+    stalled at any of these steps held the connection open forever. The
+    command timeout now covers the whole exchange, and the handshake has a
+    60-second deadline.
+
+  The fix is in the shared SSH layer, so the OPNsense, pfSense and PAN-OS
+  clients and the TFTP backup trigger get the same bounds. New regression tests
+  run against an in-process SSH server that hangs a command, never confirms a
+  channel open, or stalls the handshake. The previous code fails all of them.
+
 ## 1.3.51 - 2026-10-24
 
 ### Security
