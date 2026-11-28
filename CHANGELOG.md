@@ -7,17 +7,20 @@
   left one CLI process behind on the FortiGate. Each one held a slot in the
   admin-session table (100 slots by default) and about 40 MB of RAM. At the
   default 15-minute interval the table filled in about 25 hours, and then the
-  firewall refused *every* login: GUI, SSH and console. Three defects caused it:
+  firewall refused *every* login: GUI, SSH and console. The cause was the
+  first item below; the other two are related gaps found on the way:
   - `diagnose sys top` was sent in its interactive form, which refreshes until
     `q` is typed and never ends on a non-interactive channel. Every poll burned
     the full 10-minute command timeout on it. `GetProcessTop` now sends the
     single-iteration form (`diagnose sys top 1 20 1`) with a 60-second budget,
     and it runs last in the FortiGate diagnostics, so a firmware that ignored
     the iteration count would cost only that one snapshot.
-  - A command timeout closed only the SSH *channel*. FortiOS keeps a busy CLI
-    process alive after a channel close, so the slot stayed held. A timeout now
-    closes the whole TCP connection, which is what makes FortiOS end the CLI
-    process and release the slot. Later commands on that client fail fast.
+  - A command timeout closed only the SSH *channel*. It now closes the whole
+    TCP connection, so a stuck device can never pin a poll forever and later
+    commands on that client fail fast. This does **not** free the slot of a
+    command that never ends: measured on FortiOS 7.6.8, the CLI process of a
+    non-interactive command survives the probe disconnecting. That is why
+    every command the probe sends must end on its own.
   - Opening the channel and requesting the PTY happened *before* the timeout
     watchdog started, and the SSH handshake had no deadline at all
     (`ssh.ClientConfig.Timeout` covers only the TCP connect). A device that
@@ -28,7 +31,7 @@
   The fix is in the shared SSH layer, so the OPNsense, pfSense and PAN-OS
   clients and the TFTP backup trigger get the same bounds. New regression tests
   run against an in-process SSH server that hangs a command, never confirms a
-  channel open, or stalls the handshake. The previous code fails all of them.
+  channel open, or stalls the handshake; the previous code fails all four.
 
 ## 1.3.51 - 2026-10-24
 

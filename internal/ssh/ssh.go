@@ -201,14 +201,14 @@ func (c *FortiGateClient) executeRaw(command string, requestPty bool, timeout ti
 //
 // The timeout covers the WHOLE exchange — opening the channel, the PTY request
 // and the command itself — and on expiry it closes the entire SSH connection,
-// not just the channel. Closing only the channel is not enough: a device whose
-// CLI process is stuck (an interactive command waiting for input, a pager, a
-// command that never ends) keeps that process alive after the channel close,
-// and may never confirm the next channel open, so the following NewSession
-// would block forever with the TCP connection — and the device's
-// admin-session slot — held open. FortiOS releases the slot and kills the CLI
-// process only when the TCP connection goes away. After a timeout the client
-// is unusable; later commands fail fast and the caller's Close is a no-op.
+// not just the channel, so a stuck device can never pin a poll (and its TCP
+// connection) forever. After a timeout the client is unusable; later commands
+// fail fast and the caller's Close is a no-op.
+//
+// This does NOT free the device side of a command that never ends: measured on
+// FortiOS 7.6, the CLI process of an exec channel survives both the channel
+// close and the TCP close, still holding its admin-session slot. Every command
+// sent must therefore terminate on its own (see processTopCommand).
 func runCommandRaw(client *ssh.Client, command string, requestPty bool, timeout time.Duration) (string, error) {
 	type result struct {
 		out []byte
@@ -367,8 +367,9 @@ func trimToConfigHeader(out string) string {
 // The bare `diagnose sys top` is interactive: it refreshes until `q` is typed
 // and never ends on a non-interactive channel. It used to burn the full
 // 10-minute command timeout every poll, and the CLI process it started stayed
-// alive on the FortiGate afterwards, holding an admin-session slot. One
-// iteration of the default 20 lines returns a single snapshot and exits.
+// alive on the FortiGate afterwards (even after the probe disconnected),
+// holding an admin-session slot. One iteration of the default 20 lines returns
+// a single snapshot and exits — verified on FortiOS 7.6.8 (about 4s, exit 0).
 const processTopCommand = "diagnose sys top 1 20 1"
 
 // processTopTimeout bounds GetProcessTop well below commandTimeout: one
