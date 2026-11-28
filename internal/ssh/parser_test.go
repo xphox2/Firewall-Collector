@@ -338,15 +338,17 @@ httpsd            1234  S   0.0    1.5    9999`
 	}
 }
 
-// Header keywords ("process", "CPU", "MEM", "node") must be filtered out.
+// Header keywords ("process", "CPU", "MEM") must be filtered out. "node" is
+// not one: it is a real FortiOS daemon (see the real-capture test below).
 func TestParseProcessTop_FiltersHeaderKeywords(t *testing.T) {
 	output := `Run Time:  1 day
 process           1234  S   0.0    1.5    9999
 CPU               5678  S   0.1    0.8    8888
+MEM               4321  S   0.0    1.5    9999
 httpsd            9999  S   1.2    3.4    1111`
 	procs := ParseProcessTop(output)
 	for _, p := range procs {
-		if p.Name == "process" || p.Name == "CPU" {
+		if p.Name == "process" || p.Name == "CPU" || p.Name == "MEM" {
 			t.Errorf("header keyword %q not filtered from results", p.Name)
 		}
 	}
@@ -651,5 +653,87 @@ func TestParseFreeBSDBridgeFDB(t *testing.T) {
 	}
 	if got[2].Interface != "em0" {
 		t.Errorf("no-Vlan-column row wrong: %+v", got[2])
+	}
+}
+
+// Real `diagnose sys top 1 20 1` capture (FortiOS 7.6.8, hostname neutralised),
+// as GetProcessTop returns it after cleanOutput. Rows with a scheduling-priority
+// flag after the state letter ("S <") were dropped, and so was the real "node"
+// daemon (filtered as if it were a header word): 17 of 20 parsed.
+func TestParseProcessTop_RealCapture_PriorityFlag(t *testing.T) {
+	output := cleanOutput(`FGT-TEST # 11:57:47 AM up 0 days, 1 hours and 33 minutes
+3U, 0N, 0S, 97I, 0WA, 0HI, 0SI, 0ST; 3882T, 2526F
+          httpsd     4755      S       5.0     1.1    1
+          hasync     2119      S <     0.5     2.2    0
+            node     2108      S       0.5     2.0    0
+           snmpd     2116      S       0.5     1.0    1
+          hatalk     2118      S <     0.5     0.9    0
+          fcnacd     2151      S       0.5     0.8    0
+       ipshelper     2101      S       0.0     2.3    0
+         cmdbsvr     2019      S       0.0     2.0    0
+             wad     2199      S       0.0     1.7    1
+             wad     2196      S       0.0     1.5    0
+          cw_acd     2137      S       0.0     1.4    1
+             wad     2197      S       0.0     1.3    0
+ initXXXXXXXXXXX        1      S       0.0     1.2    0
+            csfd     2345      S       0.0     1.2    1
+       forticron     2098      S       0.0     1.2    0
+             wad     2178      S       0.0     1.2    0
+          httpsd     4747      S       0.0     1.1    1
+             wad     2179      S       0.0     1.1    1
+             wad     2181      S       0.0     1.1    0
+         miglogd     2223      S       0.0     1.1    1
+
+FGT-TEST #`)
+	procs := ParseProcessTop(output)
+	wantPIDs := []int{4755, 2119, 2108, 2116, 2118, 2151, 2101, 2019, 2199, 2196,
+		2137, 2197, 1, 2345, 2098, 2178, 4747, 2179, 2181, 2223}
+	if len(procs) != len(wantPIDs) {
+		t.Fatalf("parsed %d processes, want all %d", len(procs), len(wantPIDs))
+	}
+	byPID := map[int]ProcessInfo{}
+	for i, p := range procs {
+		if p.PID != wantPIDs[i] {
+			t.Errorf("row %d: PID %d, want %d (capture order)", i, p.PID, wantPIDs[i])
+		}
+		byPID[p.PID] = p
+	}
+	hasync, ok := byPID[2119]
+	if !ok {
+		t.Fatal("hasync (S <) missing")
+	}
+	if hasync.Name != "hasync" || hasync.CPU != 0.5 || hasync.Memory != 2.2 || hasync.Command != "hasync (S)" {
+		t.Errorf("hasync = %+v, want name hasync, CPU 0.5, Memory 2.2, Command \"hasync (S)\"", hasync)
+	}
+	if _, ok := byPID[2118]; !ok {
+		t.Error("hatalk (S <) missing")
+	}
+	if p, ok := byPID[2108]; !ok || p.Name != "node" {
+		t.Error("node daemon (PID 2108) missing")
+	}
+}
+
+// The low-priority flag ("S N"), and either flag written without the space.
+// Memory is asserted too, so a one-column shift cannot slip through.
+func TestParseProcessTop_PriorityFlagVariants(t *testing.T) {
+	output := `Run Time:  1 day
+lowprio           1001  S N   0.2    0.4    0
+packed            1002  S<    0.3    0.5    1
+packednice        1004  SN    0.7    0.8    0
+plain             1003  R     1.0    0.6    0`
+	procs := ParseProcessTop(output)
+	want := []struct {
+		name     string
+		state    string
+		cpu, mem float64
+	}{{"lowprio", "S", 0.2, 0.4}, {"packed", "S", 0.3, 0.5}, {"packednice", "S", 0.7, 0.8}, {"plain", "R", 1.0, 0.6}}
+	if len(procs) != len(want) {
+		t.Fatalf("parsed %d processes, want %d: %+v", len(procs), len(want), procs)
+	}
+	for i, w := range want {
+		p := procs[i]
+		if p.Name != w.name || p.Command != w.name+" ("+w.state+")" || p.CPU != w.cpu || p.Memory != w.mem {
+			t.Errorf("procs[%d] = %+v, want %s state %s CPU %v mem %v", i, p, w.name, w.state, w.cpu, w.mem)
+		}
 	}
 }
