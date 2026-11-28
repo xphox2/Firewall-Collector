@@ -338,15 +338,17 @@ httpsd            1234  S   0.0    1.5    9999`
 	}
 }
 
-// Header keywords ("process", "CPU", "MEM", "node") must be filtered out.
+// Header keywords ("process", "CPU", "MEM") must be filtered out. "node" is
+// not one: it is a real FortiOS daemon (see the real-capture test below).
 func TestParseProcessTop_FiltersHeaderKeywords(t *testing.T) {
 	output := `Run Time:  1 day
 process           1234  S   0.0    1.5    9999
 CPU               5678  S   0.1    0.8    8888
+MEM               4321  S   0.0    1.5    9999
 httpsd            9999  S   1.2    3.4    1111`
 	procs := ParseProcessTop(output)
 	for _, p := range procs {
-		if p.Name == "process" || p.Name == "CPU" {
+		if p.Name == "process" || p.Name == "CPU" || p.Name == "MEM" {
 			t.Errorf("header keyword %q not filtered from results", p.Name)
 		}
 	}
@@ -684,11 +686,16 @@ func TestParseProcessTop_RealCapture_PriorityFlag(t *testing.T) {
 
 FGT-TEST #`)
 	procs := ParseProcessTop(output)
-	if len(procs) != 20 {
-		t.Fatalf("parsed %d processes, want all 20", len(procs))
+	wantPIDs := []int{4755, 2119, 2108, 2116, 2118, 2151, 2101, 2019, 2199, 2196,
+		2137, 2197, 1, 2345, 2098, 2178, 4747, 2179, 2181, 2223}
+	if len(procs) != len(wantPIDs) {
+		t.Fatalf("parsed %d processes, want all %d", len(procs), len(wantPIDs))
 	}
 	byPID := map[int]ProcessInfo{}
-	for _, p := range procs {
+	for i, p := range procs {
+		if p.PID != wantPIDs[i] {
+			t.Errorf("row %d: PID %d, want %d (capture order)", i, p.PID, wantPIDs[i])
+		}
 		byPID[p.PID] = p
 	}
 	hasync, ok := byPID[2119]
@@ -707,23 +714,26 @@ FGT-TEST #`)
 }
 
 // The low-priority flag ("S N"), and either flag written without the space.
+// Memory is asserted too, so a one-column shift cannot slip through.
 func TestParseProcessTop_PriorityFlagVariants(t *testing.T) {
 	output := `Run Time:  1 day
 lowprio           1001  S N   0.2    0.4    0
 packed            1002  S<    0.3    0.5    1
+packednice        1004  SN    0.7    0.8    0
 plain             1003  R     1.0    0.6    0`
 	procs := ParseProcessTop(output)
-	if len(procs) != 3 {
-		t.Fatalf("parsed %d processes, want 3: %+v", len(procs), procs)
-	}
 	want := []struct {
-		name  string
-		state string
-		cpu   float64
-	}{{"lowprio", "S", 0.2}, {"packed", "S", 0.3}, {"plain", "R", 1.0}}
+		name     string
+		state    string
+		cpu, mem float64
+	}{{"lowprio", "S", 0.2, 0.4}, {"packed", "S", 0.3, 0.5}, {"packednice", "S", 0.7, 0.8}, {"plain", "R", 1.0, 0.6}}
+	if len(procs) != len(want) {
+		t.Fatalf("parsed %d processes, want %d: %+v", len(procs), len(want), procs)
+	}
 	for i, w := range want {
-		if procs[i].Name != w.name || procs[i].Command != w.name+" ("+w.state+")" || procs[i].CPU != w.cpu {
-			t.Errorf("procs[%d] = %+v, want %s state %s CPU %v", i, procs[i], w.name, w.state, w.cpu)
+		p := procs[i]
+		if p.Name != w.name || p.Command != w.name+" ("+w.state+")" || p.CPU != w.cpu || p.Memory != w.mem {
+			t.Errorf("procs[%d] = %+v, want %s state %s CPU %v mem %v", i, p, w.name, w.state, w.cpu, w.mem)
 		}
 	}
 }

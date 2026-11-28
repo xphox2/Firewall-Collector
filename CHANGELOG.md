@@ -11,12 +11,14 @@
     high priority (e.g. `hasync`, `hatalk`, the HA daemons) or `S N` for low
     priority — failed the row regex. The flag is now accepted and ignored; the
     reported state (`hasync (S)`) is unchanged in format.
-  - the real `node` daemon (FortiOS's Node.js process, about 2% of memory on a
-    VM) was filtered out as if it were a header word. A real header can never
-    match the row regex, so `node` is no longer filtered.
+  - the real `node` daemon (about 2% of memory on a VM) was filtered out as if
+    it were a header word. No line FortiOS `top` prints (uptime, the
+    `3U, 0N, ...` summary, the `U, process PID T ...` header) matches the row
+    regex, verified against a real capture, so `node` is no longer filtered.
+    Only the `<` and `N` flags are accepted; any other marker is still skipped.
 
-  New tests use the real capture plus the `S N`, `S<` and plain-state forms;
-  the previous parser fails both.
+  New tests use the real capture (asserting its exact set of 20 PIDs) plus the
+  `S N`, `S<`, `SN` and plain-state forms; the previous parser fails both.
 
 ## 1.3.52 - 2026-11-28
 

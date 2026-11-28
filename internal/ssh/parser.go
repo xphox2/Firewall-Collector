@@ -142,8 +142,10 @@ func ParseProcessTop(output string) []ProcessInfo {
 		matches := processTopRegex.FindStringSubmatch(line)
 		if len(matches) >= 6 {
 			name := matches[1]
-			// Not "node": that is a real FortiOS daemon (the Node.js process,
-			// ~2% of memory on a VM), not a header word.
+			// Not "node": that is a real FortiOS daemon (~2% of memory on a
+			// VM), not a header word. No line FortiOS top prints (uptime,
+			// "3U, 0N, ..." summary, "U, process PID T ..." header) matches
+			// processTopRegex, so it never reaches this filter.
 			if name == "process" || name == "CPU" || name == "MEM" {
 				continue
 			}
