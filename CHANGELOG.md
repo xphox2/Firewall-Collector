@@ -12,9 +12,12 @@
   - `diagnose sys top` was sent in its interactive form, which refreshes until
     `q` is typed and never ends on a non-interactive channel. Every poll burned
     the full 10-minute command timeout on it. `GetProcessTop` now sends the
-    single-iteration form (`diagnose sys top 1 20 1`) with a 60-second budget,
-    and it runs last in the FortiGate diagnostics, so a firmware that ignored
-    the iteration count would cost only that one snapshot.
+    single-iteration form (`diagnose sys top 1 20 1`), verified on FortiOS
+    7.6.8 to return one snapshot and exit in about 4 seconds. That command
+    ending on its own is what stops the leak. It also gets a 60-second budget
+    and runs last: if a firmware ever ignored the iteration count it would
+    still leak a slot per poll, but the other diagnostics would not be lost
+    with it.
   - A command timeout closed only the SSH *channel*. It now closes the whole
     TCP connection, so a stuck device can never pin a poll forever and later
     commands on that client fail fast. This does **not** free the slot of a
@@ -29,9 +32,19 @@
     60-second deadline.
 
   The fix is in the shared SSH layer, so the OPNsense, pfSense and PAN-OS
-  clients and the TFTP backup trigger get the same bounds. New regression tests
-  run against an in-process SSH server that hangs a command, never confirms a
-  channel open, or stalls the handshake; the previous code fails all four.
+  clients, the TFTP backup trigger and the `collector ssh-test` subcommand get
+  the same bounds (`ssh-test all` now also runs `process` last). New regression
+  tests run against an in-process SSH server that hangs a command, never
+  confirms a channel open, never answers the PTY request, or stalls the
+  handshake; the previous code fails every one of these leak tests.
+
+### Changed
+- **FortiGate SSH diagnostic failures are now logged.** Interface, sensor,
+  license, performance, VPN and process-top failures were silently skipped.
+  Since a command timeout now closes the whole connection, every diagnostic
+  after it fails too, and the log now says so instead of the poll quietly
+  coming back empty. (The ARP supplement stays silent: it fails on every poll
+  on multi-VDOM FortiGates by design.)
 
 ## 1.3.51 - 2026-10-24
 

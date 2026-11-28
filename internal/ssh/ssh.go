@@ -21,7 +21,7 @@ var (
 	// SSH handshake + authentication that follows it. ssh.ClientConfig.Timeout
 	// only covers the TCP connect, so without an explicit deadline a device that
 	// accepts the socket but stalls the handshake would hold the connection open
-	// forever. Vars so tests can shorten them.
+	// forever. handshakeTimeout is a var so tests can shorten it.
 	dialTimeout      = 30 * time.Second
 	handshakeTimeout = 60 * time.Second
 )
@@ -97,19 +97,19 @@ func dialSSH(host string, port int, username, password, keyFile, keyPassphrase s
 			observedHostKey = ssh.FingerprintSHA256(key)
 			return nil
 		},
-		Timeout: dialTimeout,
 	}
 	addr := net.JoinHostPort(host, fmt.Sprint(port))
-	conn, err := (&net.Dialer{Timeout: dialTimeout, KeepAlive: 15 * time.Second}).Dial("tcp", addr)
+	// Dial and handshake separately: ClientConfig.Timeout is read only by
+	// ssh.Dial, and bounds only the TCP connect even there.
+	conn, err := net.DialTimeout("tcp", addr, dialTimeout)
 	if err != nil {
 		return nil, "", fmt.Errorf("ssh dial failed: %w", err)
 	}
 	// Deadline the handshake + auth, then clear it: per-command timeouts are
 	// enforced by runCommandRaw, which closes this connection on expiry.
 	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
-	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, config) // closes conn on failure
 	if err != nil {
-		conn.Close()
 		return nil, observedHostKey, fmt.Errorf("ssh dial failed: %w", err)
 	}
 	_ = conn.SetDeadline(time.Time{})
@@ -373,7 +373,7 @@ func trimToConfigHeader(out string) string {
 const processTopCommand = "diagnose sys top 1 20 1"
 
 // processTopTimeout bounds GetProcessTop well below commandTimeout: one
-// iteration finishes in about a second, so anything slower is a hang.
+// iteration took about 4s on a real device, so anything near 60s is a hang.
 const processTopTimeout = 60 * time.Second
 
 func (c *FortiGateClient) GetProcessTop() (string, error) {

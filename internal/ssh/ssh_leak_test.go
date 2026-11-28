@@ -1,9 +1,11 @@
 package ssh
 
-// Regression tests for the SSH connection leak: a FortiGate admin-session slot
-// (and a ~40 MB CLI process) is only released when the probe's TCP connection
-// actually goes away. Every timeout path must therefore tear down the whole
-// connection, and no step of a poll may block without a deadline.
+// Regression tests for the SSH session leak. No step of a poll may block
+// without a deadline, and every timeout must tear down the whole connection so
+// a stuck device can never pin a poll. (Tearing down the connection does NOT
+// free the FortiGate's slot for a command that never ends — measured on
+// FortiOS 7.6.8 — which is why the commands themselves must terminate; see
+// TestGetProcessTop_UsesBoundedForm.)
 
 import (
 	"crypto/ed25519"
@@ -22,9 +24,10 @@ import (
 type serverMode int
 
 const (
-	modeNormal       serverMode = iota // run the command, echo it back, exit 0
-	modeHangCommand                    // accept the channel and the exec, never finish
-	modeNeverConfirm                   // never answer the channel-open request
+	modeNormal        serverMode = iota // run the command, echo it back, exit 0
+	modeHangCommand                     // accept the channel and the exec, never finish
+	modeNeverConfirm                    // never answer the channel-open request
+	modeNeverReplyPty                   // accept the channel, never answer pty-req
 )
 
 type fakeDevice struct {
@@ -90,6 +93,9 @@ func (d *fakeDevice) serveChannels(chans <-chan ssh.NewChannel) {
 			for req := range reqs {
 				switch req.Type {
 				case "pty-req":
+					if d.mode == modeNeverReplyPty {
+						continue // stall the PTY request
+					}
 					req.Reply(true, nil)
 				case "exec":
 					cmd := string(req.Payload[4:])
@@ -129,7 +135,7 @@ func (d *fakeDevice) waitClosed(t *testing.T) {
 	select {
 	case <-d.closed:
 	case <-time.After(5 * time.Second):
-		t.Fatal("TCP connection still open on the device side — the admin-session slot would leak")
+		t.Fatal("TCP connection still open on the device side — the poll would pin it forever")
 	}
 }
 
@@ -161,7 +167,7 @@ func TestRunCommand_NormalPath_ConnectionStaysUsable(t *testing.T) {
 
 // A command that never ends (the bare interactive `diagnose sys top`, a pager
 // waiting for a key) must not leave the connection open: the timeout closes
-// the TCP connection so the device kills the CLI process and frees the slot.
+// the TCP connection rather than only the channel.
 func TestRunCommand_HungCommand_ClosesConnection(t *testing.T) {
 	d := startFakeDevice(t, modeHangCommand)
 	c := connectFake(t, d)
@@ -210,12 +216,33 @@ func TestRunCommand_ChannelNeverConfirmed_TimesOutAndCloses(t *testing.T) {
 }
 
 func TestRunCommand_PtyPathHonoursTimeout(t *testing.T) {
-	d := startFakeDevice(t, modeHangCommand)
-	c := connectFake(t, d)
-	if _, err := c.ExecuteWithPty("execute backup config tftp f 10.0.0.1", 300*time.Millisecond); err == nil {
-		t.Fatal("want timeout error")
+	// modeHangCommand: the PTY is granted, the command never ends.
+	// modeNeverReplyPty: the PTY request itself is never answered — the old
+	// code sent it before starting its watchdog, so it blocked forever.
+	for name, mode := range map[string]serverMode{"hung command": modeHangCommand, "pty never answered": modeNeverReplyPty} {
+		t.Run(name, func(t *testing.T) {
+			d := startFakeDevice(t, mode)
+			c := connectFake(t, d)
+			done := make(chan error, 1)
+			start := time.Now()
+			go func() {
+				_, err := c.ExecuteWithPty("execute backup config tftp f 10.0.0.1", 300*time.Millisecond)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), "timed out") {
+					t.Fatalf("want timeout error, got %v", err)
+				}
+				if time.Since(start) > 3*time.Second {
+					t.Fatalf("timeout not honoured: took %v", time.Since(start))
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("PTY path blocked past the command timeout")
+			}
+			d.waitClosed(t)
+		})
 	}
-	d.waitClosed(t)
 }
 
 // A device that accepts the TCP socket but never speaks SSH must not hold the

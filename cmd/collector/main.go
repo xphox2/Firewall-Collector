@@ -1087,31 +1087,43 @@ func (c *Collector) sshPollDevice(dev relay.DeviceInfo) {
 }
 
 // fortiGateSSHDiagnostics runs the FortiOS-only SSH telemetry commands (process
-// top, interface errors, sensors, license, performance, VPN status).
+// top, interface errors, sensors, license, performance, VPN status). Failures
+// are logged: a command timeout closes the whole SSH connection, so every
+// diagnostic after it fails too, and the log must say why the poll came back
+// empty.
 func (c *Collector) fortiGateSSHDiagnostics(dev relay.DeviceInfo, fgt *ssh.FortiGateClient) {
-	interfaceOutput, err := fgt.GetInterfaceList()
-	if err == nil {
-		c.sendInterfaceErrors(dev, interfaceOutput)
+	logFail := func(check string, err error) {
+		log.Printf("[SSH] %s failed for %s: %v", check, dev.Name, err)
 	}
 
-	sensorOutput, err := fgt.GetSensorInfo()
-	if err == nil {
-		c.sendSensorDetails(dev, sensorOutput)
+	if out, err := fgt.GetInterfaceList(); err != nil {
+		logFail("Interface list", err)
+	} else {
+		c.sendInterfaceErrors(dev, out)
 	}
 
-	licenseOutput, err := fgt.GetLicenseStatus()
-	if err == nil {
-		c.sendLicenseDetails(dev, licenseOutput)
+	if out, err := fgt.GetSensorInfo(); err != nil {
+		logFail("Sensor list", err)
+	} else {
+		c.sendSensorDetails(dev, out)
 	}
 
-	perfOutput, err := fgt.GetPerformanceStatus()
-	if err == nil {
-		c.sendPerformanceStatus(dev, perfOutput)
+	if out, err := fgt.GetLicenseStatus(); err != nil {
+		logFail("License status", err)
+	} else {
+		c.sendLicenseDetails(dev, out)
 	}
 
-	phase1Output, phase2Output, err := fgt.GetVPNStatus()
-	if err == nil {
-		c.sendVPNStatuses(dev, phase1Output, phase2Output)
+	if out, err := fgt.GetPerformanceStatus(); err != nil {
+		logFail("Performance status", err)
+	} else {
+		c.sendPerformanceStatus(dev, out)
+	}
+
+	if phase1, phase2, err := fgt.GetVPNStatus(); err != nil {
+		logFail("VPN status", err)
+	} else {
+		c.sendVPNStatuses(dev, phase1, phase2)
 	}
 
 	// ARP supplement: only when the server speaks schema v5 AND the last SNMP
@@ -1137,12 +1149,16 @@ func (c *Collector) fortiGateSSHDiagnostics(dev relay.DeviceInfo, fgt *ssh.Forti
 	}
 
 	// Process snapshot runs LAST: it is the only FortiOS command here with an
-	// interactive form (`diagnose sys top`). If a firmware ever ignores the
-	// iteration count, the command times out and the SSH connection is torn
-	// down — running it last means that costs this one snapshot, not every
-	// diagnostic queued behind it.
-	if processOutput, err := fgt.GetProcessTop(); err == nil {
-		c.sendProcessSnapshot(dev, processOutput)
+	// interactive form (`diagnose sys top`). The bounded form ends on its own
+	// (verified on FortiOS 7.6.8), and that alone is what prevents the leak.
+	// If a firmware ever ignored the iteration count, the command would time
+	// out after 60s and its CLI process would still leak one admin-session
+	// slot per poll; running it last only keeps the other diagnostics from
+	// being lost with it.
+	if out, err := fgt.GetProcessTop(); err != nil {
+		logFail("Process top", err)
+	} else {
+		c.sendProcessSnapshot(dev, out)
 	}
 }
 
