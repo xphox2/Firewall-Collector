@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.3.52 - 2026-11-28
+
+### Fixed
+- **SSH polling no longer leaks FortiGate admin sessions.** Every SSH poll
+  left one CLI process behind on the FortiGate. Each one held a slot in the
+  admin-session table (100 slots by default) and about 40 MB of RAM. At the
+  default 15-minute interval the table filled in about 25 hours, and then the
+  firewall refused *every* login: GUI, SSH and console. The cause was the
+  first item below; the other two are related gaps found on the way:
+  - `diagnose sys top` was sent in its interactive form, which refreshes until
+    `q` is typed and never ends on a non-interactive channel. Every poll burned
+    the full 10-minute command timeout on it. `GetProcessTop` now sends the
+    single-iteration form (`diagnose sys top 1 20 1`), verified on FortiOS
+    7.6.8 to return one snapshot and exit in about 4 seconds. That command
+    ending on its own is what stops the leak. It also gets a 60-second budget
+    and runs last: if a firmware ever ignored the iteration count it would
+    still leak a slot per poll, but the other diagnostics would not be lost
+    with it.
+  - A command timeout closed only the SSH *channel*. It now closes the whole
+    TCP connection, so a stuck device can never pin a poll forever and later
+    commands on that client fail fast. This does **not** free the slot of a
+    command that never ends: measured on FortiOS 7.6.8, the CLI process of a
+    non-interactive command survives the probe disconnecting. That is why
+    every command the probe sends must end on its own.
+  - Opening the channel and requesting the PTY happened *before* the timeout
+    watchdog started, and the SSH handshake had no deadline at all
+    (`ssh.ClientConfig.Timeout` covers only the TCP connect). A device that
+    stalled at any of these steps held the connection open forever. The
+    command timeout now covers the whole exchange, and the handshake has a
+    60-second deadline.
+
+  The fix is in the shared SSH layer, so the OPNsense, pfSense and PAN-OS
+  clients, the TFTP backup trigger and the `collector ssh-test` subcommand get
+  the same bounds (`ssh-test all` now also runs `process` last). New regression
+  tests run against an in-process SSH server that hangs a command, never
+  confirms a channel open, never answers the PTY request, or stalls the
+  handshake; the previous code fails every one of these leak tests.
+
+### Security
+- **Go toolchain bumped to 1.26.11** (`go.mod`) for the standard-library
+  `net/http` advisory GO-2026-6859, which `govulncheck` reports as reachable
+  from the collector. Fixed in Go 1.26.11.
+
+### Changed
+- **FortiGate SSH diagnostic failures are now logged.** Interface, sensor,
+  license, performance, VPN and process-top failures were silently skipped.
+  Since a command timeout now closes the whole connection, every diagnostic
+  after it fails too, and the log now says so instead of the poll quietly
+  coming back empty. (The ARP supplement stays silent: it fails on every poll
+  on multi-VDOM FortiGates by design.)
+
 ## 1.3.51 - 2026-10-24
 
 ### Security

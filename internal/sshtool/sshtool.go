@@ -223,7 +223,9 @@ func resolvePassword(passwordStdin bool, stdin io.Reader, stderr io.Writer) (str
 func selectedChecks(command string) []string {
 	switch command {
 	case "all":
-		return []string{"checksum", "config", "process", "interface", "sensor", "license", "performance", "vpn", "ha"}
+		// "process" runs last: if `diagnose sys top` ever overran its budget the
+		// timeout closes the connection, failing every check after it.
+		return []string{"checksum", "config", "interface", "sensor", "license", "performance", "vpn", "ha", "process"}
 	case "checksum", "config", "process", "interface", "sensor", "license", "performance", "vpn", "ha":
 		return []string{command}
 	default:
