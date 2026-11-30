@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"firewall-collector/internal/relay"
@@ -228,4 +229,78 @@ func TestSSHVPN_IncompleteReadSendsNoInventory(t *testing.T) {
 	if len(sink.vpnStatuses) == 0 {
 		t.Error("truncated read: parsed rows must still be sent")
 	}
+}
+
+// orderSink records the order of the VPN sends and can fail the row send, to
+// pin "inventory after the rows' send was ATTEMPTED, whatever its outcome".
+type orderSink struct {
+	*fakeSink
+	calls  []string
+	vpnErr error
+}
+
+func (o *orderSink) SendVPNStatuses(s []relay.VPNStatus) error {
+	o.calls = append(o.calls, "rows")
+	_ = o.fakeSink.SendVPNStatuses(s)
+	return o.vpnErr
+}
+
+func (o *orderSink) SendVPNInventory(inv relay.VPNInventory) error {
+	o.calls = append(o.calls, "inventory")
+	return o.fakeSink.SendVPNInventory(inv)
+}
+
+func TestVPNInventory_SentAfterRowsEvenWhenRowsFail(t *testing.T) {
+	for _, rowsErr := range []error{nil, errors.New("send VPN statuses returned status 503 (buffered)")} {
+		name := "rows ok"
+		if rowsErr != nil {
+			name = "rows failed"
+		}
+		t.Run("snmp/"+name, func(t *testing.T) {
+			sink := &orderSink{fakeSink: &fakeSink{}, vpnErr: rowsErr}
+			f := vpnFakeSNMP{vpn: []relay.VPNStatus{{TunnelName: "site-a", TunnelType: "ipsec"}}}
+			c := newTestCollector(sink, func(string, int, string, string, *snmp.SNMPv3Config) (deviceSNMP, error) {
+				return f, nil
+			})
+			c.pollDevice(validDevice(), false)
+			if !reflect.DeepEqual(sink.calls, []string{"rows", "inventory"}) {
+				t.Errorf("send order = %v, want [rows inventory]", sink.calls)
+			}
+		})
+		t.Run("ssh/"+name, func(t *testing.T) {
+			sink := &orderSink{fakeSink: &fakeSink{}, vpnErr: rowsErr}
+			c := newTestCollector(sink, nil)
+			c.sendVPNStatuses(validDevice(), sshPhase1Complete, sshPhase2Complete)
+			if !reflect.DeepEqual(sink.calls, []string{"rows", "inventory"}) {
+				t.Errorf("send order = %v, want [rows inventory]", sink.calls)
+			}
+		})
+	}
+}
+
+// A phase2 line over bufio.Scanner's default 64 KiB used to stop the parse
+// silently — later tunnels vanished while ConfigBlockComplete still said
+// "complete", so they would read as deleted. With the 1 MiB buffer the later
+// tunnel is parsed and listed; a line beyond 1 MiB is a scan error and
+// suppresses the inventory.
+func TestSSHVPN_LongLine(t *testing.T) {
+	phase2 := func(comment string) string {
+		return "config vpn ipsec phase2-interface\n" +
+			"edit \"HQ-p2\"\nset phase1name \"HQ\"\nset comments \"" + comment + "\"\nnext\n" +
+			"edit \"HQ-p2b\"\nset phase1name \"HQ\"\nnext\nend"
+	}
+	t.Run("over 64 KiB is parsed whole", func(t *testing.T) {
+		c, sink := sshCollector()
+		c.sendVPNStatuses(validDevice(), sshPhase1Complete, phase2(strings.Repeat("x", 100*1024)))
+		if len(sink.vpnInventories) != 1 || !reflect.DeepEqual(sink.vpnInventories[0].Tunnels, []string{"HQ-p2", "HQ-p2b"}) {
+			t.Fatalf("inventories = %+v, want one listing [HQ-p2 HQ-p2b]", sink.vpnInventories)
+		}
+	})
+	t.Run("over 1 MiB suppresses the inventory", func(t *testing.T) {
+		c, sink := sshCollector()
+		c.sendVPNStatuses(validDevice(), sshPhase1Complete, phase2(strings.Repeat("x", 2<<20)))
+		if len(sink.vpnInventories) != 0 {
+			t.Fatalf("inventories = %d, want 0 (scan stopped early)", len(sink.vpnInventories))
+		}
+	})
 }

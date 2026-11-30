@@ -1803,8 +1803,11 @@ func (c *Collector) sendPerformanceStatus(dev relay.DeviceInfo, output string) {
 }
 
 func (c *Collector) sendVPNStatuses(dev relay.DeviceInfo, phase1Output, phase2Output string) {
-	phase1Tunnels := ssh.ParseVPNPhase1(phase1Output)
-	phase2Tunnels := ssh.ParseVPNPhase2(phase2Output)
+	// The Checked parsers report a scan that stopped early (a line over the
+	// scanner limit): the rows parsed so far still go out, but such a listing
+	// is not complete, so it never becomes an inventory.
+	phase1Tunnels, p1Err := ssh.ParseVPNPhase1Checked(phase1Output)
+	phase2Tunnels, p2Err := ssh.ParseVPNPhase2Checked(phase2Output)
 
 	phase1Map := make(map[string]ssh.VPNPhase1Info)
 	for _, p1 := range phase1Tunnels {
@@ -1859,7 +1862,8 @@ func (c *Collector) sendVPNStatuses(dev relay.DeviceInfo, phase1Output, phase2Ou
 	// complete — otherwise a truncated or failed read would claim that the
 	// tunnels it missed were deleted. An empty but complete config sends [].
 	// Sent after the rows' send was attempted, whatever its outcome.
-	if !ssh.ConfigBlockComplete(phase1Output, "vpn ipsec phase1-interface") ||
+	if p1Err != nil || p2Err != nil ||
+		!ssh.ConfigBlockComplete(phase1Output, "vpn ipsec phase1-interface") ||
 		!ssh.ConfigBlockComplete(phase2Output, "vpn ipsec phase2-interface") {
 		log.Printf("[SSH] VPN inventory skipped for %s: phase1/phase2 output is not a complete config listing", dev.Name)
 		return

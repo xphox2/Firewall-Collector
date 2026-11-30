@@ -607,9 +607,34 @@ func subnetToCIDR(addr, mask string) string {
 	return (&net.IPNet{IP: ip.Mask(ipMask), Mask: ipMask}).String()
 }
 
+// vpnScanMaxLine bounds one line of a `show vpn ipsec phase{1,2}-interface`
+// listing. bufio.Scanner's default (64 KiB) stops SILENTLY on a longer line —
+// a long `set comments`, certificate or selector list — and every tunnel after
+// it would be missing from the parse while ConfigBlockComplete (which splits
+// the whole string) still called the listing complete. 1 MiB is far above any
+// real line; a longer one is reported through the Checked parsers' error.
+const vpnScanMaxLine = 1 << 20
+
+func newVPNScanner(output string) *bufio.Scanner {
+	sc := bufio.NewScanner(strings.NewReader(output))
+	sc.Buffer(make([]byte, 0, 64*1024), vpnScanMaxLine)
+	return sc
+}
+
+// ParseVPNPhase1 parses `show vpn ipsec phase1-interface`. A scan error
+// (a line over vpnScanMaxLine) truncates the result silently; callers that
+// must know the listing is whole use ParseVPNPhase1Checked.
 func ParseVPNPhase1(output string) []VPNPhase1Info {
+	tunnels, _ := ParseVPNPhase1Checked(output)
+	return tunnels
+}
+
+// ParseVPNPhase1Checked is ParseVPNPhase1 that also returns the scanner's
+// error: a non-nil error means the parse stopped early and the tunnels are
+// NOT the complete configured set.
+func ParseVPNPhase1Checked(output string) ([]VPNPhase1Info, error) {
 	var tunnels []VPNPhase1Info
-	scanner := bufio.NewScanner(strings.NewReader(output))
+	scanner := newVPNScanner(output)
 
 	var current VPNPhase1Info
 
@@ -654,12 +679,21 @@ func ParseVPNPhase1(output string) []VPNPhase1Info {
 		tunnels = append(tunnels, current)
 	}
 
+	return tunnels, scanner.Err()
+}
+
+// ParseVPNPhase2 parses `show vpn ipsec phase2-interface`; see ParseVPNPhase1
+// for the scan-error caveat and ParseVPNPhase2Checked.
+func ParseVPNPhase2(output string) []VPNPhase2Info {
+	tunnels, _ := ParseVPNPhase2Checked(output)
 	return tunnels
 }
 
-func ParseVPNPhase2(output string) []VPNPhase2Info {
+// ParseVPNPhase2Checked is ParseVPNPhase2 that also returns the scanner's
+// error (non-nil = the parse stopped early, the listing is not complete).
+func ParseVPNPhase2Checked(output string) ([]VPNPhase2Info, error) {
 	var tunnels []VPNPhase2Info
-	scanner := bufio.NewScanner(strings.NewReader(output))
+	scanner := newVPNScanner(output)
 
 	var current VPNPhase2Info
 
@@ -707,7 +741,7 @@ func ParseVPNPhase2(output string) []VPNPhase2Info {
 		tunnels = append(tunnels, current)
 	}
 
-	return tunnels
+	return tunnels, scanner.Err()
 }
 
 var (

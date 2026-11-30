@@ -30,6 +30,16 @@
 - The SSH VPN read stamps one timestamp on every row of a cycle (it was
   taken per row), so the rows and the inventory share it.
 
+### Review fixes
+- The phase1/phase2 parsers now scan lines up to 1 MiB. `bufio.Scanner`'s
+  default 64 KiB limit stopped the parse silently on a long line (a long
+  `set comments`, for example), so later tunnels were missing while the
+  listing still looked complete. A scan that still stops early (a line over
+  1 MiB) is reported by the new `ParseVPNPhase1Checked` /
+  `ParseVPNPhase2Checked` and suppresses that cycle's inventory.
+- Tests pin the send order on both the SNMP and SSH paths: the inventory is
+  sent after the rows' send was attempted, including when that send fails.
+
 ## 1.3.53 - 2026-11-28
 
 ### Fixed
