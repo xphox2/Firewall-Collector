@@ -37,9 +37,20 @@ type fakeDevice struct {
 	mu       sync.Mutex
 	commands []string
 	closed   chan struct{} // closed when the client's TCP connection is gone
+	// replies, when set, holds the exact bytes the device writes for a
+	// command (e.g. a real FortiOS exec-channel capture); other commands
+	// still get the "out:<cmd>" echo.
+	replies map[string]string
 }
 
 func startFakeDevice(t *testing.T, mode serverMode) *fakeDevice {
+	t.Helper()
+	return startFakeDeviceWithReplies(t, mode, nil)
+}
+
+// startFakeDeviceWithReplies is startFakeDevice with canned per-command
+// replies, fixed before the server goroutine starts (no data race).
+func startFakeDeviceWithReplies(t *testing.T, mode serverMode, replies map[string]string) *fakeDevice {
 	t.Helper()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -58,7 +69,7 @@ func startFakeDevice(t *testing.T, mode serverMode) *fakeDevice {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &fakeDevice{t: t, ln: ln, mode: mode, closed: make(chan struct{})}
+	d := &fakeDevice{t: t, ln: ln, mode: mode, closed: make(chan struct{}), replies: replies}
 	t.Cleanup(func() { ln.Close() })
 
 	go func() {
@@ -106,7 +117,11 @@ func (d *fakeDevice) serveChannels(chans <-chan ssh.NewChannel) {
 					if d.mode == modeHangCommand {
 						continue // interactive command: never ends
 					}
-					ch.Write([]byte("out:" + cmd + "\n"))
+					if r, ok := d.replies[cmd]; ok {
+						ch.Write([]byte(r))
+					} else {
+						ch.Write([]byte("out:" + cmd + "\n"))
+					}
 					ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
 					ch.Close()
 				default:

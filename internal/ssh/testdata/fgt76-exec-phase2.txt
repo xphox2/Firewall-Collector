@@ -1,0 +1,24 @@
+******WARNING: This firmware failed signature validation.******
+Fortinet cannot verify the authenticity of this firmware and therefore
+there may be a risk that the firmware contains code unknown to Fortinet.
+In short, Fortinet cannot validate the firmware and makes no warranties
+or representations concerning the firmware.
+
+LAB-FGT-02(Primary) (Interim)# config vpn ipsec phase2-interface
+    edit "e2e-a"
+        set phase1name "e2e-a"
+        set proposal aes256-sha256
+        set dhgrp 20 21
+        set src-subnet 10.255.1.0 255.255.255.0
+        set dst-subnet 10.255.2.0 255.255.255.0
+    next
+    edit "e2e-b"
+        set phase1name "e2e-b"
+        set proposal aes256-sha256
+        set dhgrp 20 21
+        set src-subnet 10.255.3.0 255.255.255.0
+        set dst-subnet 10.255.4.0 255.255.255.0
+    next
+end
+
+LAB-FGT-02(Primary) (Interim)# 

@@ -619,13 +619,44 @@ func (s *SNMPClient) GetVPNStatus(vendor ...string) ([]relay.VPNStatus, error) {
 	return statuses, nil
 }
 
-func getOrCreateVPN(m map[int]*relay.VPNStatus, index int) *relay.VPNStatus {
-	if v, exists := m[index]; exists {
+// getOrCreateVPN returns the row for key k, creating it on first use. It is
+// generic over the key so the int-indexed vendor parsers and the FortiGate
+// VPN parsers (keyed by the full index suffix, see oidIndexSuffix) share it.
+func getOrCreateVPN[K comparable](m map[K]*relay.VPNStatus, k K) *relay.VPNStatus {
+	if v, exists := m[k]; exists {
 		return v
 	}
 	v := &relay.VPNStatus{}
-	m[index] = v
+	m[k] = v
 	return v
+}
+
+// oidIndexSuffix returns the full row index of oid under the column OID base:
+// everything after base+".", e.g. "5.1" for base+".5.1". It reports false
+// unless that suffix has at least one arc and every arc is a non-negative
+// decimal integer — so the bare base, a trailing dot, an empty arc, a
+// non-numeric or negative arc, and a base that matches only as a string
+// prefix (".1.2" against ".1.21.5") are all rejected.
+//
+// Use it where a table's index can have more than one arc. FortiOS 7.6 indexes
+// fgVpnTunTable by two arcs (e.g. 5.1 and 6.1); getIndexFromOID keeps only
+// the last one, so distinct tunnels sharing it collapsed into one row.
+func oidIndexSuffix(oid, base string) (string, bool) {
+	suffix, ok := strings.CutPrefix(oid, base+".")
+	if !ok || suffix == "" {
+		return "", false
+	}
+	for _, arc := range strings.Split(suffix, ".") {
+		if arc == "" {
+			return "", false
+		}
+		for i := 0; i < len(arc); i++ {
+			if arc[i] < '0' || arc[i] > '9' {
+				return "", false
+			}
+		}
+	}
+	return suffix, true
 }
 
 func getIndexFromOID(oid, base string) int {

@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.3.55 - 2026-11-30
+
+### Fixed
+- **FortiOS 7.6 SNMP: VPN tunnels no longer collapse into one row.** FortiOS
+  7.6 indexes the base tunnel table (`fgVpnTunTable`) by two arcs; a live
+  7.6.8 walk listed one tunnel at `.5.1` and another at `.6.1`. The parser
+  keyed rows by the last arc only, so every tunnel sharing it merged into a
+  single row: a multi-tunnel 7.6 box reported one tunnel, and the schema-v7
+  inventory then named only that one, so the others read as deleted. The
+  FortiGate site-to-site, dial-up and SSL-VPN parsers now key rows by the
+  full index suffix (new `oidIndexSuffix`, which accepts only all-numeric
+  arcs under the exact column). A single-arc index keys exactly as before.
+  Other tables keep the last-arc helper. Expect tunnels that were hidden on
+  7.6 boxes to appear, and a tunnel that is really down may now raise
+  VPN_TUNNEL_DOWN.
+- **FortiGate SSH: the VPN inventory is now sent.** `ConfigBlockComplete`
+  rejected every real FortiOS exec-channel read, so no `ssh_config` inventory
+  was ever sent. Real output starts with a firmware banner, has the CLI
+  prompt glued to the header (`HOST (vdom) # config vpn ipsec
+  phase1-interface`), and ends with a bare prompt line. The check now:
+  - accepts that glued header, but only at depth 0 before any header, and
+    records the prompt;
+  - after the outermost `end`, allows only bare lines equal to that prompt
+    (with no recorded prompt, nothing may follow, as before);
+  - still fails on `Command fail`, `Unknown action`, truncation and a second
+    block. A config value can never pose as the prompt.
+  New tests drive scrubbed FortiOS 7.6.8 captures
+  (`internal/ssh/testdata/fgt76-exec-phase{1,2}.txt`) through a fake SSH
+  device, `cleanOutput`, the completeness check and the parsers, and through
+  `sendVPNStatuses`.
+- The "VPN inventory skipped" log now names the condition that failed:
+  phase1 or phase2 parse error, or phase1 or phase2 incomplete.
+
+### Compatibility
+- No relay or schema change: still schema v7, same payloads.
+
 ## 1.3.54 - 2026-11-29
 
 ### Added

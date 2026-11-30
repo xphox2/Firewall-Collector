@@ -1113,41 +1113,77 @@ func ParseFreeBSDBridgeFDB(output string) []BridgeFDBEntryInfo {
 // output is complete only when:
 //   - it carries no FortiOS CLI error (`Command fail`, `Unknown action`);
 //   - the `config <section>` header line is present;
-//   - the depth never goes negative and first returns to 0 on the LAST line,
-//     which is `end` (nothing may follow the outermost block — a multi-VDOM
-//     `config vdom` wrapper closes on the last line too).
+//   - the depth never goes negative and returns to 0 exactly once, on an
+//     `end` (a multi-VDOM `config vdom` wrapper balances around the section
+//     and closes last);
+//   - nothing follows that outermost `end` except bare prompt lines equal to
+//     the prompt recorded from the header (below). With no recorded prompt,
+//     nothing may follow it.
 //
-// Lines before the first `config` (none are expected on an exec channel) do
-// not change the depth.
+// Real exec-channel output from FortiOS (7.6.8, captured) is framed: a
+// firmware banner, then the header with the CLI prompt GLUED to it
+// (`HOST (vdom) # config vpn ipsec phase1-interface`), then the block, then a
+// bare prompt line. cleanOutput strips the prompts only for FW-/FGT-/FG-
+// hostnames, and never the glued one. So the header is also accepted as
+// P + "config <section>" where strings.TrimSpace(P) ends in `#` or `$` — but
+// only at depth 0 before any header was seen (a value inside a block can
+// never pose as one); it records the prompt TrimSpace(P) and opens the block.
+// Lines before the first `config` (the banner) do not change the depth.
 func ConfigBlockComplete(output, section string) bool {
 	if strings.Contains(output, "Command fail") || strings.Contains(output, "Unknown action") {
 		return false
 	}
 	header := "config " + section
-	var lines []string
-	for _, l := range strings.Split(output, "\n") {
-		if t := strings.TrimSpace(l); t != "" {
-			lines = append(lines, t)
+	sawHeader, closed, depth := false, false, 0
+	prompt := ""
+	for _, raw := range strings.Split(output, "\n") {
+		l := strings.TrimSpace(raw)
+		if l == "" {
+			continue
 		}
-	}
-	sawHeader, opened, depth := false, false, 0
-	for i, l := range lines {
+		if closed {
+			// Only the device's own prompt may follow the outermost block.
+			if prompt != "" && l == prompt {
+				continue
+			}
+			return false
+		}
 		switch {
 		case strings.HasPrefix(l, "config "):
 			if l == header {
 				sawHeader = true
 			}
 			depth++
-			opened = true
 		case l == "end":
 			depth--
 			if depth < 0 {
 				return false
 			}
-			if depth == 0 && i != len(lines)-1 {
-				return false // the outermost block closed before the output ended
+			if depth == 0 {
+				closed = true
+			}
+		case depth == 0 && !sawHeader:
+			if p, ok := gluedPromptHeader(l, header); ok {
+				prompt = p
+				sawHeader = true
+				depth++
 			}
 		}
 	}
-	return sawHeader && opened && depth == 0 && len(lines) > 0 && lines[len(lines)-1] == "end"
+	return sawHeader && closed
+}
+
+// gluedPromptHeader reports whether line is a FortiOS CLI prompt glued onto
+// header (`HOST (root) # config vpn ipsec phase1-interface`) and returns the
+// prompt, trimmed. The prompt must be more than the bare `#`/`$` sigil.
+func gluedPromptHeader(line, header string) (string, bool) {
+	p, ok := strings.CutSuffix(line, header)
+	if !ok {
+		return "", false
+	}
+	p = strings.TrimSpace(p)
+	if len(p) < 2 || (!strings.HasSuffix(p, "#") && !strings.HasSuffix(p, "$")) {
+		return "", false
+	}
+	return p, true
 }

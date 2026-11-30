@@ -252,13 +252,19 @@ func (f *FortiGateProfile) ParseSystemStatus(pdus []gosnmp.SnmpPDU) *relay.Syste
 
 func (f *FortiGateProfile) VPNBaseOID() string { return fgBaseOIDVPNTunnel }
 
+// ParseVPNStatus parses fgVpnTunTable. Rows are keyed by the FULL index
+// suffix (oidIndexSuffix), not getIndexFromOID's last arc: FortiOS 7.6 indexes
+// the table by two arcs (a live 7.6.8 walk had tunnels at 5.1 and 6.1), and
+// keying on the last arc alone merged every such tunnel into one row — a
+// multi-tunnel box reported a single tunnel. A single-arc index keys exactly
+// as before.
 func (f *FortiGateProfile) ParseVPNStatus(pdus []gosnmp.SnmpPDU) []relay.VPNStatus {
-	tunnelMap := make(map[int]*relay.VPNStatus)
+	tunnelMap := make(map[string]*relay.VPNStatus)
 	// Temporary storage for Phase 2 subnet selectors (source=local, dest=remote)
-	srcBeginIPs := make(map[int]string)
-	srcEndIPs := make(map[int]string)
-	dstBeginIPs := make(map[int]string)
-	dstEndIPs := make(map[int]string)
+	srcBeginIPs := make(map[string]string)
+	srcEndIPs := make(map[string]string)
+	dstBeginIPs := make(map[string]string)
+	dstEndIPs := make(map[string]string)
 
 	for _, pdu := range pdus {
 		if !isValidPDU(pdu) {
@@ -266,63 +272,59 @@ func (f *FortiGateProfile) ParseVPNStatus(pdus []gosnmp.SnmpPDU) []relay.VPNStat
 		}
 		name := pdu.Name
 		if strings.HasPrefix(name, fgOIDVPNTunnelPhase1Name+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelPhase1Name)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelPhase1Name)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.Phase1Name = safeString(pdu.Value)
 		} else if strings.HasPrefix(name, fgOIDVPNTunnelName+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelName)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelName)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.TunnelName = safeString(pdu.Value)
 		} else if strings.HasPrefix(name, fgOIDVPNTunnelRemoteGW+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelRemoteGW)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelRemoteGW)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.RemoteIP = safeString(pdu.Value)
 		} else if strings.HasPrefix(name, fgOIDVPNTunnelSrcBeginIP+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelSrcBeginIP)
-			if idx >= 0 {
+			if idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelSrcBeginIP); ok {
 				srcBeginIPs[idx] = safeString(pdu.Value)
 			}
 		} else if strings.HasPrefix(name, fgOIDVPNTunnelSrcEndIP+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelSrcEndIP)
-			if idx >= 0 {
+			if idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelSrcEndIP); ok {
 				srcEndIPs[idx] = safeString(pdu.Value)
 			}
 		} else if strings.HasPrefix(name, fgOIDVPNTunnelDstBeginIP+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelDstBeginIP)
-			if idx >= 0 {
+			if idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelDstBeginIP); ok {
 				dstBeginIPs[idx] = safeString(pdu.Value)
 			}
 		} else if strings.HasPrefix(name, fgOIDVPNTunnelDstEndIP+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelDstEndIP)
-			if idx >= 0 {
+			if idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelDstEndIP); ok {
 				dstEndIPs[idx] = safeString(pdu.Value)
 			}
 		} else if strings.HasPrefix(name, fgOIDVPNTunnelInOctets+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelInOctets)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelInOctets)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.BytesIn = uint64(gosnmp.ToBigInt(pdu.Value).Uint64())
 		} else if strings.HasPrefix(name, fgOIDVPNTunnelOutOctets+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelOutOctets)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelOutOctets)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.BytesOut = uint64(gosnmp.ToBigInt(pdu.Value).Uint64())
 		} else if strings.HasPrefix(name, fgOIDVPNTunnelStatus+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelStatus)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelStatus)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
@@ -335,8 +337,8 @@ func (f *FortiGateProfile) ParseVPNStatus(pdus []gosnmp.SnmpPDU) []relay.VPNStat
 				t.State = "inactive"
 			}
 		} else if strings.HasPrefix(name, fgOIDVPNTunnelUpTime+".") {
-			idx := getIndexFromOID(name, fgOIDVPNTunnelUpTime)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNTunnelUpTime)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
@@ -372,11 +374,13 @@ func (f *FortiGateProfile) ParseVPNStatus(pdus []gosnmp.SnmpPDU) []relay.VPNStat
 
 func (f *FortiGateProfile) DialupVPNBaseOID() string { return fgBaseOIDVPNDialup }
 
+// ParseDialupVPNStatus parses fgVpnDialupTable, keyed by the full index
+// suffix like ParseVPNStatus, so a multi-arc index cannot merge peers.
 func (f *FortiGateProfile) ParseDialupVPNStatus(pdus []gosnmp.SnmpPDU) []relay.VPNStatus {
-	tunnelMap := make(map[int]*relay.VPNStatus)
-	srcBegin := make(map[int]string)
-	srcEnd := make(map[int]string)
-	dstAddr := make(map[int]string)
+	tunnelMap := make(map[string]*relay.VPNStatus)
+	srcBegin := make(map[string]string)
+	srcEnd := make(map[string]string)
+	dstAddr := make(map[string]string)
 
 	for _, pdu := range pdus {
 		if !isValidPDU(pdu) {
@@ -384,44 +388,41 @@ func (f *FortiGateProfile) ParseDialupVPNStatus(pdus []gosnmp.SnmpPDU) []relay.V
 		}
 		name := pdu.Name
 		if strings.HasPrefix(name, fgOIDVPNDialupGateway+".") {
-			idx := getIndexFromOID(name, fgOIDVPNDialupGateway)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNDialupGateway)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.RemoteIP = safeString(pdu.Value)
 		} else if strings.HasPrefix(name, fgOIDVPNDialupLifetime+".") {
-			idx := getIndexFromOID(name, fgOIDVPNDialupLifetime)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNDialupLifetime)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.TunnelUptime = uint64(gosnmp.ToBigInt(pdu.Value).Uint64())
 		} else if strings.HasPrefix(name, fgOIDVPNDialupSrcBegin+".") {
-			idx := getIndexFromOID(name, fgOIDVPNDialupSrcBegin)
-			if idx >= 0 {
+			if idx, ok := oidIndexSuffix(name, fgOIDVPNDialupSrcBegin); ok {
 				srcBegin[idx] = safeString(pdu.Value)
 			}
 		} else if strings.HasPrefix(name, fgOIDVPNDialupSrcEnd+".") {
-			idx := getIndexFromOID(name, fgOIDVPNDialupSrcEnd)
-			if idx >= 0 {
+			if idx, ok := oidIndexSuffix(name, fgOIDVPNDialupSrcEnd); ok {
 				srcEnd[idx] = safeString(pdu.Value)
 			}
 		} else if strings.HasPrefix(name, fgOIDVPNDialupDstAddr+".") {
-			idx := getIndexFromOID(name, fgOIDVPNDialupDstAddr)
-			if idx >= 0 {
+			if idx, ok := oidIndexSuffix(name, fgOIDVPNDialupDstAddr); ok {
 				dstAddr[idx] = safeString(pdu.Value)
 			}
 		} else if strings.HasPrefix(name, fgOIDVPNDialupInOctets+".") {
-			idx := getIndexFromOID(name, fgOIDVPNDialupInOctets)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNDialupInOctets)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.BytesIn = uint64(gosnmp.ToBigInt(pdu.Value).Uint64())
 		} else if strings.HasPrefix(name, fgOIDVPNDialupOutOctets+".") {
-			idx := getIndexFromOID(name, fgOIDVPNDialupOutOctets)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDVPNDialupOutOctets)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
@@ -619,37 +620,39 @@ func (f *FortiGateProfile) TrapOIDs() map[string]TrapDef {
 
 func (f *FortiGateProfile) SSLVPNBaseOID() string { return fgBaseOIDSSLVPNTunnel }
 
+// ParseSSLVPNTunnels parses fgVpnSslTunnelTable, keyed by the full index
+// suffix like ParseVPNStatus, so a multi-arc index cannot merge sessions.
 func (f *FortiGateProfile) ParseSSLVPNTunnels(pdus []gosnmp.SnmpPDU) []relay.VPNStatus {
-	tunnelMap := make(map[int]*relay.VPNStatus)
+	tunnelMap := make(map[string]*relay.VPNStatus)
 	for _, pdu := range pdus {
 		if !isValidPDU(pdu) {
 			continue
 		}
 		name := pdu.Name
 		if strings.HasPrefix(name, fgOIDSSLVPNTunnelUserName+".") {
-			idx := getIndexFromOID(name, fgOIDSSLVPNTunnelUserName)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDSSLVPNTunnelUserName)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.TunnelName = "sslvpn-" + safeString(pdu.Value)
 		} else if strings.HasPrefix(name, fgOIDSSLVPNTunnelSrcIP+".") {
-			idx := getIndexFromOID(name, fgOIDSSLVPNTunnelSrcIP)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDSSLVPNTunnelSrcIP)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.RemoteIP = safeString(pdu.Value)
 		} else if strings.HasPrefix(name, fgOIDSSLVPNTunnelBytesIn+".") {
-			idx := getIndexFromOID(name, fgOIDSSLVPNTunnelBytesIn)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDSSLVPNTunnelBytesIn)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
 			t.BytesIn = uint64(gosnmp.ToBigInt(pdu.Value).Uint64())
 		} else if strings.HasPrefix(name, fgOIDSSLVPNTunnelBytesOut+".") {
-			idx := getIndexFromOID(name, fgOIDSSLVPNTunnelBytesOut)
-			if idx < 0 {
+			idx, ok := oidIndexSuffix(name, fgOIDSSLVPNTunnelBytesOut)
+			if !ok {
 				continue
 			}
 			t := getOrCreateVPN(tunnelMap, idx)
