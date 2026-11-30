@@ -1066,3 +1066,54 @@ func ParseFreeBSDBridgeFDB(output string) []BridgeFDBEntryInfo {
 	}
 	return out
 }
+
+// ConfigBlockComplete reports whether a `show <section>` output is a whole,
+// well-formed FortiOS config listing — the precondition for treating the
+// tunnels parsed from it as the device's COMPLETE configured set (schema v7 VPN
+// inventory). The parsers above accept any text and return whatever matched,
+// so a truncated read, a CLI error or a wrong VDOM context would otherwise
+// read as "these are all the tunnels".
+//
+// cleanOutput trims indentation, so nesting is tracked by counting: a line
+// starting `config ` opens a block, a line equal to `end` closes one. The
+// output is complete only when:
+//   - it carries no FortiOS CLI error (`Command fail`, `Unknown action`);
+//   - the `config <section>` header line is present;
+//   - the depth never goes negative and first returns to 0 on the LAST line,
+//     which is `end` (nothing may follow the outermost block — a multi-VDOM
+//     `config vdom` wrapper closes on the last line too).
+//
+// Lines before the first `config` (none are expected on an exec channel) do
+// not change the depth.
+func ConfigBlockComplete(output, section string) bool {
+	if strings.Contains(output, "Command fail") || strings.Contains(output, "Unknown action") {
+		return false
+	}
+	header := "config " + section
+	var lines []string
+	for _, l := range strings.Split(output, "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			lines = append(lines, t)
+		}
+	}
+	sawHeader, opened, depth := false, false, 0
+	for i, l := range lines {
+		switch {
+		case strings.HasPrefix(l, "config "):
+			if l == header {
+				sawHeader = true
+			}
+			depth++
+			opened = true
+		case l == "end":
+			depth--
+			if depth < 0 {
+				return false
+			}
+			if depth == 0 && i != len(lines)-1 {
+				return false // the outermost block closed before the output ended
+			}
+		}
+	}
+	return sawHeader && opened && depth == 0 && len(lines) > 0 && lines[len(lines)-1] == "end"
+}

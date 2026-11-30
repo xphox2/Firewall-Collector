@@ -737,3 +737,35 @@ plain             1003  R     1.0    0.6    0`
 		}
 	}
 }
+
+func TestConfigBlockComplete(t *testing.T) {
+	const sec = "vpn ipsec phase1-interface"
+	cases := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"complete", "config vpn ipsec phase1-interface\nedit \"A\"\nset remote-gw 203.0.113.1\nnext\nend", true},
+		{"empty but complete", "config vpn ipsec phase1-interface\nend", true},
+		{"indented (pre-trim)", "config vpn ipsec phase1-interface\n    edit \"A\"\n    next\nend\n", true},
+		{"nested config block", "config vpn ipsec phase1-interface\nedit \"A\"\nconfig ipv4-exclude-range\nedit 1\nnext\nend\nnext\nend", true},
+		{"multi-vdom wrapper", "config vdom\nedit root\nconfig vpn ipsec phase1-interface\nedit \"A\"\nnext\nend\nnext\nend", true},
+		{"value that looks like end", "config vpn ipsec phase1-interface\nedit \"A\"\nset comments \"end\"\nnext\nend", true},
+		{"truncated", "config vpn ipsec phase1-interface\nedit \"A\"\nset remote-gw 203.0.113.1", false},
+		{"missing end", "config vpn ipsec phase1-interface\nedit \"A\"\nnext", false},
+		{"truncated inside nested", "config vpn ipsec phase1-interface\nedit \"A\"\nconfig ipv4-exclude-range\nedit 1\nnext\nend", false},
+		{"command fail", "Command fail. Return code -61", false},
+		{"unknown action", "Unknown action 0", false},
+		{"error after a block", "config vpn ipsec phase1-interface\nend\nCommand fail. Return code -61", false},
+		{"text after end", "config vpn ipsec phase1-interface\nend\nsomething else", false},
+		{"two outer blocks", "config vpn ipsec phase1-interface\nend\nconfig vpn ipsec phase1-interface\nend", false},
+		{"wrong section", "config vpn ipsec phase2-interface\nend", false},
+		{"stray end first", "end\nconfig vpn ipsec phase1-interface\nend", false},
+		{"empty", "", false},
+	}
+	for _, tc := range cases {
+		if got := ConfigBlockComplete(tc.out, sec); got != tc.want {
+			t.Errorf("%s: ConfigBlockComplete = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

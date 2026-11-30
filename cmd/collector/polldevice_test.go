@@ -82,6 +82,13 @@ type fakeSink struct {
 	topoSendCount int
 	// topoUnsupported simulates a pre-v5 server (TopologySupported false).
 	topoUnsupported bool
+	// vpnInventories records every schema-v7 VPN inventory sent.
+	vpnInventories []relay.VPNInventory
+}
+
+func (f *fakeSink) SendVPNInventory(inv relay.VPNInventory) error {
+	f.vpnInventories = append(f.vpnInventories, inv)
+	return nil
 }
 
 func (f *fakeSink) SendSystemStatuses(s []relay.SystemStatus) error {
