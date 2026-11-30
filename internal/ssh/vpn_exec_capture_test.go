@@ -204,6 +204,17 @@ func TestConfigBlockComplete_GluedPromptCannotBeFaked(t *testing.T) {
 		{"glued header, a different prompt after", "HOST # config vpn ipsec phase1-interface\nend\nHOST2 #", false},
 		{"glued header, prompt then text", "HOST # config vpn ipsec phase1-interface\nend\nHOST #\nmore", false},
 		{"glued header, unknown action", "HOST # config vpn ipsec phase1-interface\nend\nUnknown action 0\nHOST #", false},
+		// A prompt glued onto a wrapper (multi-VDOM) opens the wrapper: the
+		// listing is complete only when the wrapper closes too.
+		{"glued vdom wrapper, complete", "HOST (global) # config vdom\nedit root\nconfig vpn ipsec phase1-interface\nedit \"A\"\nnext\nend\nnext\nend\nHOST (global) #", true},
+		{"glued vdom wrapper, cut after the first inner end", "HOST (global) # config vdom\nedit root\nconfig vpn ipsec phase1-interface\nedit \"A\"\nnext\nend", false},
+		{"glued vdom wrapper, no section inside", "HOST (global) # config vdom\nedit root\nnext\nend\nHOST (global) #", false},
+		{"glued wrapper then a glued header inside", "HOST # config vdom\nedit root\nHOST # config vpn ipsec phase1-interface\nend\nend\nHOST #", false},
+		// Only a FortiOS-shaped prompt may be glued: banner or warning text
+		// that happens to contain the header is not one.
+		{"banner text before the header", "WARNING: see the manual # config vpn ipsec phase1-interface\nend", false},
+		{"prompt with tags", "LAB-FGT-02(Primary) (Interim)# config vpn ipsec phase1-interface\nend\nLAB-FGT-02(Primary) (Interim)#", true},
+		{"prompt with a dotted hostname", "fw.lab.example # config vpn ipsec phase1-interface\nend\nfw.lab.example #", true},
 	}
 	for _, tc := range cases {
 		if got := ConfigBlockComplete(tc.out, sec1); got != tc.want {

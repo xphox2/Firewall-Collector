@@ -12,7 +12,9 @@
   FortiGate site-to-site, dial-up and SSL-VPN parsers now key rows by the
   full index suffix (new `oidIndexSuffix`, which accepts only all-numeric
   arcs under the exact column). A single-arc index keys exactly as before.
-  Other tables keep the last-arc helper. Expect tunnels that were hidden on
+  Other tables keep the last-arc helper. A PDU whose index is not all
+  numeric is now skipped instead of being filed under a guessed row. Expect
+  tunnels that were hidden on
   7.6 boxes to appear, and a tunnel that is really down may now raise
   VPN_TUNNEL_DOWN.
 - **FortiGate SSH: the VPN inventory is now sent.** `ConfigBlockComplete`
@@ -20,8 +22,12 @@
   was ever sent. Real output starts with a firmware banner, has the CLI
   prompt glued to the header (`HOST (vdom) # config vpn ipsec
   phase1-interface`), and ends with a bare prompt line. The check now:
-  - accepts that glued header, but only at depth 0 before any header, and
-    records the prompt;
+  - accepts a prompt glued onto the FIRST `config` line only, and only when
+    it has the shape of a FortiOS prompt (hostname, optional parenthesised
+    tags, then `#` or `$`), so banner text cannot pose as one. It records the
+    prompt and opens that block, whether it is the section header or a
+    multi-VDOM `config vdom` wrapper — a wrapped listing cut off after its
+    first inner `end` reads as incomplete;
   - after the outermost `end`, allows only bare lines equal to that prompt
     (with no recorded prompt, nothing may follow, as before);
   - still fails on `Command fail`, `Unknown action`, truncation and a second

@@ -1124,11 +1124,15 @@ func ParseFreeBSDBridgeFDB(output string) []BridgeFDBEntryInfo {
 // firmware banner, then the header with the CLI prompt GLUED to it
 // (`HOST (vdom) # config vpn ipsec phase1-interface`), then the block, then a
 // bare prompt line. cleanOutput strips the prompts only for FW-/FGT-/FG-
-// hostnames, and never the glued one. So the header is also accepted as
-// P + "config <section>" where strings.TrimSpace(P) ends in `#` or `$` — but
-// only at depth 0 before any header was seen (a value inside a block can
-// never pose as one); it records the prompt TrimSpace(P) and opens the block.
-// Lines before the first `config` (the banner) do not change the depth.
+// hostnames, and never the glued one. So the FIRST `config …` line may carry
+// a glued prompt P — only at depth 0, before any header and before any other
+// glued line, and only when P has the shape of a FortiOS prompt (a hostname,
+// optional parenthesised tags, then `#` or `$`; fortiPromptRegex), so neither
+// a config value nor banner text can pose as one. It records the prompt and
+// opens a block like any `config` line: the section header itself, or a
+// wrapper such as `config vdom` — so a wrapped listing cut off after its
+// first inner `end` still reads as incomplete. Lines before the first
+// `config` (the banner) do not change the depth.
 func ConfigBlockComplete(output, section string) bool {
 	if strings.Contains(output, "Command fail") || strings.Contains(output, "Unknown action") {
 		return false
@@ -1162,10 +1166,12 @@ func ConfigBlockComplete(output, section string) bool {
 			if depth == 0 {
 				closed = true
 			}
-		case depth == 0 && !sawHeader:
-			if p, ok := gluedPromptHeader(l, header); ok {
+		case depth == 0 && !sawHeader && prompt == "":
+			if p, rest, ok := gluedPromptConfig(l); ok {
 				prompt = p
-				sawHeader = true
+				if rest == header {
+					sawHeader = true
+				}
 				depth++
 			}
 		}
@@ -1173,17 +1179,25 @@ func ConfigBlockComplete(output, section string) bool {
 	return sawHeader && closed
 }
 
-// gluedPromptHeader reports whether line is a FortiOS CLI prompt glued onto
-// header (`HOST (root) # config vpn ipsec phase1-interface`) and returns the
-// prompt, trimmed. The prompt must be more than the bare `#`/`$` sigil.
-func gluedPromptHeader(line, header string) (string, bool) {
-	p, ok := strings.CutSuffix(line, header)
-	if !ok {
-		return "", false
+// fortiPromptRegex is the shape of a FortiOS CLI prompt as it is glued onto
+// exec-channel output: a hostname, optional parenthesised tags such as
+// `(Primary)`, `(Interim)`, `(root)` or `(global)`, then `#` or `$`.
+var fortiPromptRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(?:\s*\([^()\s]+\))*\s*[#$]$`)
+
+// gluedPromptConfig splits a line of the form `<prompt> config …` into the
+// prompt (trimmed) and the `config …` remainder. The prompt must match
+// fortiPromptRegex.
+func gluedPromptConfig(line string) (prompt, rest string, ok bool) {
+	for from := 0; from < len(line); {
+		j := strings.Index(line[from:], "config ")
+		if j < 0 {
+			return "", "", false
+		}
+		j += from
+		if p := strings.TrimSpace(line[:j]); p != "" && fortiPromptRegex.MatchString(p) {
+			return p, line[j:], true
+		}
+		from = j + 1
 	}
-	p = strings.TrimSpace(p)
-	if len(p) < 2 || (!strings.HasSuffix(p, "#") && !strings.HasSuffix(p, "$")) {
-		return "", false
-	}
-	return p, true
+	return "", "", false
 }
