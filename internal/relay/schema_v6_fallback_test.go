@@ -10,11 +10,12 @@ import (
 
 // TestSchemaVersionMax_IsFramingContract pins the wire-format range this
 // collector speaks: v6 is the syslog framing contract (collector 1.3.50 /
-// server 0.11.296) and Min stays 1 so mixed fleets keep working. The server's
+// server 0.11.296), v7 adds VPN inventory snapshots (collector 1.3.54 / server
+// 0.11.471), and Min stays 1 so mixed fleets keep working. The server's
 // relay.SchemaVersionMax / SchemaVersionMin must match (MIGRATING.md).
 func TestSchemaVersionMax_IsFramingContract(t *testing.T) {
-	if SchemaVersionMax != 6 {
-		t.Fatalf("SchemaVersionMax = %d, want 6 (syslog framing contract)", SchemaVersionMax)
+	if SchemaVersionMax != 7 {
+		t.Fatalf("SchemaVersionMax = %d, want 7 (VPN inventory snapshots)", SchemaVersionMax)
 	}
 	if SchemaVersionMin != 1 {
 		t.Fatalf("SchemaVersionMin = %d, want 1 (raising it is a transition release, not this one)", SchemaVersionMin)
@@ -59,8 +60,8 @@ func TestRegister_V6FallsBackToV5AgainstV5Server(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(advertised) != 2 || advertised[0] != 6 || advertised[1] != 5 {
-		t.Errorf("advertised versions = %v, want [6 5] (v6 first, then one v5 retry)", advertised)
+	if len(advertised) != 2 || advertised[0] != SchemaVersionMax || advertised[1] != 5 {
+		t.Errorf("advertised versions = %v, want [%d 5] (max first, then one v5 retry)", advertised, SchemaVersionMax)
 	}
 	if got := c.negotiatedSchema.Load(); got != 5 {
 		t.Errorf("negotiated schema = %d, want 5", got)

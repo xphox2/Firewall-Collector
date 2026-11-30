@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.3.54 - 2026-11-29
+
+### Added
+- **VPN inventory snapshots (relay schema v7).** Deleted tunnels stopped
+  being reported, but the server could not tell "deleted" from "not reported
+  this cycle", so a deleted tunnel stayed on the map for the 3 h evidence
+  horizon. After every successful config-level listing the collector now
+  posts the complete list of ipsec tunnel names, including an empty list, to
+  `POST /api/probes/:id/vpn-inventory`:
+  - FortiGate SNMP: after a successful base tunnel-table walk
+    (`fgVpnTunTable`, which lists configured site-to-site tunnels whether or
+    not they are up). Skipped when a row has no name (the walk changed
+    part-way).
+  - FortiGate SSH: after a `show vpn ipsec phase1-interface` /
+    `phase2-interface` read that is structurally complete (a `config`/`end`
+    depth count that closes exactly on the last line, no CLI error). A
+    truncated or failed read sends its rows as before, but no inventory.
+  - Dial-up, SSL-VPN and non-FortiGate VPN sources are session listings (a
+    disconnected peer just vanishes) and send no inventory.
+- Every VPN row carries its writer in a new `source` field (`snmp` or
+  `ssh_config`); older servers ignore it.
+
+### Changed
+- `SchemaVersionMax` is 7. The inventory is sent only when the server
+  negotiated v7, and never spooled. Against a v6 server the collector takes
+  the 426 and re-registers as v6. Deploy the server (0.11.471+) first, then
+  restart the collector so it re-registers.
+- The SSH VPN read stamps one timestamp on every row of a cycle (it was
+  taken per row), so the rows and the inventory share it.
+
+### Review fixes
+- The phase1/phase2 parsers now scan lines up to 1 MiB. `bufio.Scanner`'s
+  default 64 KiB limit stopped the parse silently on a long line (a long
+  `set comments`, for example), so later tunnels were missing while the
+  listing still looked complete. A scan that still stops early (a line over
+  1 MiB) is reported by the new `ParseVPNPhase1Checked` /
+  `ParseVPNPhase2Checked` and suppresses that cycle's inventory.
+- Tests pin the send order on both the SNMP and SSH paths: the inventory is
+  sent after the rows' send was attempted, including when that send fails.
+
 ## 1.3.53 - 2026-11-28
 
 ### Fixed

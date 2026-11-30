@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -735,5 +736,66 @@ plain             1003  R     1.0    0.6    0`
 		if p.Name != w.name || p.Command != w.name+" ("+w.state+")" || p.CPU != w.cpu || p.Memory != w.mem {
 			t.Errorf("procs[%d] = %+v, want %s state %s CPU %v mem %v", i, p, w.name, w.state, w.cpu, w.mem)
 		}
+	}
+}
+
+func TestConfigBlockComplete(t *testing.T) {
+	const sec = "vpn ipsec phase1-interface"
+	cases := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"complete", "config vpn ipsec phase1-interface\nedit \"A\"\nset remote-gw 203.0.113.1\nnext\nend", true},
+		{"empty but complete", "config vpn ipsec phase1-interface\nend", true},
+		{"indented (pre-trim)", "config vpn ipsec phase1-interface\n    edit \"A\"\n    next\nend\n", true},
+		{"nested config block", "config vpn ipsec phase1-interface\nedit \"A\"\nconfig ipv4-exclude-range\nedit 1\nnext\nend\nnext\nend", true},
+		{"multi-vdom wrapper", "config vdom\nedit root\nconfig vpn ipsec phase1-interface\nedit \"A\"\nnext\nend\nnext\nend", true},
+		{"value that looks like end", "config vpn ipsec phase1-interface\nedit \"A\"\nset comments \"end\"\nnext\nend", true},
+		{"truncated", "config vpn ipsec phase1-interface\nedit \"A\"\nset remote-gw 203.0.113.1", false},
+		{"missing end", "config vpn ipsec phase1-interface\nedit \"A\"\nnext", false},
+		{"truncated inside nested", "config vpn ipsec phase1-interface\nedit \"A\"\nconfig ipv4-exclude-range\nedit 1\nnext\nend", false},
+		{"command fail", "Command fail. Return code -61", false},
+		{"unknown action", "Unknown action 0", false},
+		{"error after a block", "config vpn ipsec phase1-interface\nend\nCommand fail. Return code -61", false},
+		{"text after end", "config vpn ipsec phase1-interface\nend\nsomething else", false},
+		{"two outer blocks", "config vpn ipsec phase1-interface\nend\nconfig vpn ipsec phase1-interface\nend", false},
+		{"wrong section", "config vpn ipsec phase2-interface\nend", false},
+		{"stray end first", "end\nconfig vpn ipsec phase1-interface\nend", false},
+		{"empty", "", false},
+	}
+	for _, tc := range cases {
+		if got := ConfigBlockComplete(tc.out, sec); got != tc.want {
+			t.Errorf("%s: ConfigBlockComplete = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A line over bufio.Scanner's default 64 KiB must not silently cut the parse
+// short (1 MiB buffer); a line over 1 MiB is reported as an error by the
+// Checked parsers.
+func TestParseVPNPhaseChecked_LongLines(t *testing.T) {
+	long := strings.Repeat("x", 100*1024)
+	p1 := "config vpn ipsec phase1-interface\nedit \"A\"\nset comments \"" + long + "\"\nnext\nedit \"B\"\nnext\nend"
+	t1, err := ParseVPNPhase1Checked(p1)
+	if err != nil || len(t1) != 2 || t1[1].Name != "B" {
+		t.Fatalf("phase1 over 64 KiB: tunnels=%+v err=%v, want A and B", t1, err)
+	}
+	p2 := "config vpn ipsec phase2-interface\nedit \"A2\"\nset comments \"" + long + "\"\nnext\nedit \"B2\"\nnext\nend"
+	t2, err := ParseVPNPhase2Checked(p2)
+	if err != nil || len(t2) != 2 || t2[1].Name != "B2" {
+		t.Fatalf("phase2 over 64 KiB: tunnels=%+v err=%v, want A2 and B2", t2, err)
+	}
+
+	huge := strings.Repeat("x", 2<<20)
+	if _, err := ParseVPNPhase1Checked("config vpn ipsec phase1-interface\nedit \"A\"\nset comments \"" + huge + "\"\nnext\nend"); err == nil {
+		t.Error("phase1 over 1 MiB: want a scan error")
+	}
+	if _, err := ParseVPNPhase2Checked("config vpn ipsec phase2-interface\nedit \"A\"\nset comments \"" + huge + "\"\nnext\nend"); err == nil {
+		t.Error("phase2 over 1 MiB: want a scan error")
+	}
+	// The unchecked wrappers keep their old signature and still parse.
+	if got := ParseVPNPhase1(p1); len(got) != 2 {
+		t.Errorf("ParseVPNPhase1 wrapper = %d tunnels, want 2", len(got))
 	}
 }

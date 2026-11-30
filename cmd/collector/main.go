@@ -47,7 +47,7 @@ var (
 	lastHeartbeat   time.Time
 )
 
-const version = "1.3.53"
+const version = "1.3.54"
 
 // deviceSNMP is the subset of *snmp.SNMPClient that pollDevice uses. Declaring
 // it as an interface lets tests inject a fake client in place of a live SNMP
@@ -89,6 +89,9 @@ type metricSink interface {
 	SendLoadAverage([]relay.LoadAverage) error
 	SendTopologyEntries([]relay.TopologyEntry) error
 	SendTopologyNeighbors([]relay.TopologyNeighbor) error
+	// SendVPNInventory posts a complete config-level ipsec tunnel listing
+	// (schema v7; no-op against a lower-schema server, never spooled).
+	SendVPNInventory(relay.VPNInventory) error
 	// TopologySupported gates the (expensive full-table) topology walks on
 	// the negotiated relay schema — no point walking what can't be sent.
 	TopologySupported() bool
@@ -1800,8 +1803,11 @@ func (c *Collector) sendPerformanceStatus(dev relay.DeviceInfo, output string) {
 }
 
 func (c *Collector) sendVPNStatuses(dev relay.DeviceInfo, phase1Output, phase2Output string) {
-	phase1Tunnels := ssh.ParseVPNPhase1(phase1Output)
-	phase2Tunnels := ssh.ParseVPNPhase2(phase2Output)
+	// The Checked parsers report a scan that stopped early (a line over the
+	// scanner limit): the rows parsed so far still go out, but such a listing
+	// is not complete, so it never becomes an inventory.
+	phase1Tunnels, p1Err := ssh.ParseVPNPhase1Checked(phase1Output)
+	phase2Tunnels, p2Err := ssh.ParseVPNPhase2Checked(phase2Output)
 
 	phase1Map := make(map[string]ssh.VPNPhase1Info)
 	for _, p1 := range phase1Tunnels {
@@ -1811,14 +1817,19 @@ func (c *Collector) sendVPNStatuses(dev relay.DeviceInfo, phase1Output, phase2Ou
 		phase1Map[p1.Name] = p1
 	}
 
+	// One timestamp for the whole cycle: the rows and the schema-v7 inventory
+	// must carry the same instant, so the server can tell a row from THIS read
+	// apart from one an older read left behind.
+	now := time.Now()
 	var statuses []relay.VPNStatus
 	for _, p2 := range phase2Tunnels {
 		status := relay.VPNStatus{
 			DeviceID:   dev.ID,
-			Timestamp:  time.Now(),
+			Timestamp:  now,
 			TunnelName: p2.Name,
 			TunnelType: "ipsec",
 			Phase1Name: p2.Phase1Name,
+			Source:     relay.VPNSourceSSHConfig,
 		}
 		if p1, ok := phase1Map[p2.Phase1Name]; ok {
 			status.RemoteIP = p1.RemoteGateway
@@ -1842,10 +1853,103 @@ func (c *Collector) sendVPNStatuses(dev relay.DeviceInfo, phase1Output, phase2Ou
 	}
 
 	if len(statuses) > 0 {
-		if err := c.relayClient.SendVPNStatuses(statuses); err != nil {
+		if err := c.sink.SendVPNStatuses(statuses); err != nil {
 			log.Printf("[SSH] Failed to send VPN statuses for %s: %v", dev.Name, err)
 		}
 	}
+
+	// Schema-v7 inventory: only when BOTH config reads are structurally
+	// complete — otherwise a truncated or failed read would claim that the
+	// tunnels it missed were deleted. An empty but complete config sends [].
+	// Sent after the rows' send was attempted, whatever its outcome.
+	if p1Err != nil || p2Err != nil ||
+		!ssh.ConfigBlockComplete(phase1Output, "vpn ipsec phase1-interface") ||
+		!ssh.ConfigBlockComplete(phase2Output, "vpn ipsec phase2-interface") {
+		log.Printf("[SSH] VPN inventory skipped for %s: phase1/phase2 output is not a complete config listing", dev.Name)
+		return
+	}
+	if err := c.sink.SendVPNInventory(sshVPNInventory(dev.ID, now, statuses)); err != nil {
+		log.Printf("[SSH] Failed to send VPN inventory for %s: %v", dev.Name, err)
+	}
+}
+
+// sshVPNInventory lists the phase2 names of one SSH config read, deduplicated
+// and never nil.
+func sshVPNInventory(deviceID uint, takenAt time.Time, rows []relay.VPNStatus) relay.VPNInventory {
+	inv := relay.VPNInventory{DeviceID: deviceID, Source: relay.VPNSourceSSHConfig, TakenAt: takenAt, Tunnels: []string{}}
+	seen := make(map[string]bool)
+	for _, r := range rows {
+		if r.TunnelName == "" || seen[r.TunnelName] {
+			continue
+		}
+		seen[r.TunnelName] = true
+		inv.Tunnels = append(inv.Tunnels, r.TunnelName)
+	}
+	return inv
+}
+
+// pollVPN sends the device's VPN rows (as before) and, for FortiGate, the
+// schema-v7 VPN inventory: the complete list of `ipsec` tunnel names from the
+// base tunnel table (fgVpnTunTable), which lists every configured site-to-site
+// phase2 whether or not it is up. The inventory is what lets the server stop
+// showing a tunnel that was deleted from the device.
+//
+// It is sent only when the base walk SUCCEEDED (GetVPNStatus returns an error
+// on a base-walk failure and nothing is sent then), including when the table
+// is empty — `sendMetric` would drop an empty result, so the rows and the
+// inventory are handled here instead. It is sent after the rows' send was
+// attempted, whatever its outcome: a row that spools carries this cycle's
+// timestamp and its name is in this cycle's list, so the server never treats
+// it as gone. Dial-up and SSL-VPN rows are session listings (a disconnected
+// peer simply vanishes), so they are never part of an inventory.
+func (c *Collector) pollVPN(client deviceSNMP, dev relay.DeviceInfo, vendor string, now time.Time) {
+	items, err := client.GetVPNStatus(vendor)
+	if err != nil {
+		return
+	}
+	for i := range items {
+		items[i].DeviceID = dev.ID
+		items[i].Timestamp = now
+		items[i].Source = relay.VPNSourceSNMP
+	}
+	if len(items) > 0 {
+		if serr := c.sink.SendVPNStatuses(items); serr != nil {
+			log.Printf("[SNMP] Failed to send VPN statuses for %s: %v", dev.Name, serr)
+		}
+	}
+	if !isFortiGateVendor(vendor) {
+		return
+	}
+	inv, ok := snmpVPNInventory(dev.ID, now, items)
+	if !ok {
+		log.Printf("[SNMP] VPN inventory skipped for %s: a base-table row has no tunnel name (walk changed mid-way)", dev.Name)
+		return
+	}
+	if ierr := c.sink.SendVPNInventory(inv); ierr != nil {
+		log.Printf("[SNMP] Failed to send VPN inventory for %s: %v", dev.Name, ierr)
+	}
+}
+
+// snmpVPNInventory builds the SNMP inventory from one cycle's rows: the names
+// of the `ipsec` (base-table) rows, deduplicated, never nil. ok is false when a
+// base-table row has an empty name — the column walk saw a row appear or
+// vanish part-way, so the listing cannot be vouched for and is skipped.
+func snmpVPNInventory(deviceID uint, takenAt time.Time, rows []relay.VPNStatus) (relay.VPNInventory, bool) {
+	inv := relay.VPNInventory{DeviceID: deviceID, Source: relay.VPNSourceSNMP, TakenAt: takenAt, Tunnels: []string{}}
+	seen := make(map[string]bool)
+	for _, r := range rows {
+		if r.TunnelType != "ipsec" {
+			continue
+		}
+		if r.TunnelName == "" {
+			return relay.VPNInventory{}, false
+		}
+		if !seen[r.TunnelName] {
+			seen[r.TunnelName] = true
+			inv.Tunnels = append(inv.Tunnels, r.TunnelName)
+		}
+	}
+	return inv, true
 }
 
 // sendMetric collects one optional metric set, stamps each record with the
@@ -1986,11 +2090,9 @@ func (c *Collector) pollDevice(dev relay.DeviceInfo, collectTopology bool) {
 		c.cacheInterfaceAddresses(dev.ID, ifAddrs)
 	}
 
-	// Collect VPN tunnel status (silently skip if device has no VPN)
-	sendMetric(
-		func() ([]relay.VPNStatus, error) { return client.GetVPNStatus(vendor) },
-		func(v *relay.VPNStatus) { v.DeviceID = dev.ID; v.Timestamp = now },
-		c.sink.SendVPNStatuses, dev.Name, "VPN statuses")
+	// Collect VPN tunnel status (silently skip if device has no VPN), then —
+	// for FortiGate only — the schema-v7 inventory of the base tunnel table.
+	c.pollVPN(client, dev, vendor, now)
 
 	// Collect hardware sensors (silently skip if device doesn't support it)
 	sendMetric(

@@ -151,6 +151,30 @@ type VPNStatus struct {
 	// Phase1 details from SSH
 	InterfaceName string `json:"interface_name"`
 	Mode          string `json:"mode"`
+	// Source names the writer that produced the row (schema v7): VPNSourceSNMP
+	// or VPNSourceSSHConfig. The server matches a row only against an
+	// inventory from the same source. Empty on rows from other paths.
+	Source string `json:"source,omitempty"`
+}
+
+// VPN row / inventory writer names (schema v7).
+const (
+	VPNSourceSNMP      = "snmp"
+	VPNSourceSSHConfig = "ssh_config"
+)
+
+// VPNInventory is a COMPLETE config-level listing of one device's ipsec
+// tunnels from one writer (schema v7): every tunnel_name of the `ipsec` rows
+// that writer produced in the cycle stamped TakenAt. It is sent only after a
+// listing the collector can vouch for — a successful FortiGate SNMP base-table
+// walk, or a structurally complete SSH phase1/phase2 config read — including
+// an empty one. Tunnels is never nil on the wire: an empty listing is `[]`,
+// because the server reads a missing/null list as "not a listing".
+type VPNInventory struct {
+	DeviceID uint      `json:"device_id"`
+	Source   string    `json:"source"`
+	TakenAt  time.Time `json:"taken_at"`
+	Tunnels  []string  `json:"tunnels"`
 }
 
 type TrapEvent struct {
@@ -554,9 +578,22 @@ type Config struct {
 // 426 fallback in Register re-registers as v5 and nothing else changes.
 // Deploy the server first. Min stays 1; raising it to 6 is a later transition
 // release.
+// v7 adds VPN INVENTORY snapshots (collector 1.3.54 / server 0.11.471): after
+// every successful config-level VPN listing — the FortiGate SNMP base tunnel
+// table and the FortiGate SSH `show vpn ipsec phase{1,2}-interface` read — the
+// collector POSTs the complete list of ipsec tunnel names it saw (VPNInventory,
+// `[]` when there are none) to /vpn-inventory, and tags every VPNStatus row
+// with its writer (`source`: "snmp" | "ssh_config"). The server uses two
+// consecutive inventories to stop showing tunnels that were DELETED from the
+// device instead of letting them linger for the 3 h evidence horizon. Gated on
+// negotiated schema ≥ 7 and sent via doSnapshotSend (never spooled — a
+// replayed old listing must never stand in for a newer one). Deploy the
+// server first; against a ≤ v6 server the 426 fallback re-registers as v6 and
+// no inventory is sent (the `source` field on rows is ignored by older
+// servers, which decode leniently).
 const (
 	SchemaVersionMin = 1
-	SchemaVersionMax = 6
+	SchemaVersionMax = 7
 )
 
 // AgentVersion is the collector's own software version, reported on register
@@ -1907,6 +1944,21 @@ func (c *Client) SendTopologyNeighbors(neighbors []TopologyNeighbor) error {
 		return nil
 	}
 	return c.doSnapshotSend("topology-neighbors", "topology neighbors", neighbors)
+}
+
+// SendVPNInventory posts one device's complete ipsec tunnel listing (schema
+// v7). It no-ops against a server that negotiated a lower schema, and it uses
+// doSnapshotSend — never the spillover queue — because a listing replayed
+// after a newer one would make the server treat the newer tunnels as gone.
+// A dropped inventory is harmless: the next cycle sends a fresh one.
+func (c *Client) SendVPNInventory(inv VPNInventory) error {
+	if c.negotiatedSchema.Load() < 7 {
+		return nil
+	}
+	if inv.Tunnels == nil {
+		inv.Tunnels = []string{}
+	}
+	return c.doSnapshotSend("vpn-inventory", "VPN inventory", inv)
 }
 
 // TopologySupported reports whether the negotiated relay schema carries the

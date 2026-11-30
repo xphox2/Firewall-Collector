@@ -5,7 +5,7 @@ import (
 )
 
 // v6FormatValues is the closed set of `format` values the relay schema v6
-// framing contract promises the server (relay.SchemaVersionMax = 6). A new
+// framing contract promises the server (introduced at relay schema v6). A new
 // value is a wire-format change and must bump the schema on both repos.
 var v6FormatValues = map[Format]bool{
 	FormatFortiOSKV: true,
