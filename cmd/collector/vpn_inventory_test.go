@@ -2,12 +2,16 @@ package main
 
 import (
 	"errors"
+	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
 	"firewall-collector/internal/relay"
 	"firewall-collector/internal/snmp"
+
+	"github.com/gosnmp/gosnmp"
 )
 
 // vpnFakeSNMP is fakeSNMP with a configurable VPN result and interface-walk
@@ -303,4 +307,103 @@ func TestSSHVPN_LongLine(t *testing.T) {
 			t.Fatalf("inventories = %d, want 0 (scan stopped early)", len(sink.vpnInventories))
 		}
 	})
+}
+
+// FortiOS 7.6 indexes fgVpnTunTable by two arcs (a live 7.6.8 walk had e2e-a
+// at 5.1 and e2e-b at 6.1). Run such a walk through the REAL FortiGate parser
+// and the poll path: both tunnels must be rows and both must be listed — the
+// old last-arc key merged them, so the inventory named only one and the other
+// read as deleted.
+func TestPollVPN_FortiOS76TwoArcWalkListsBothTunnels(t *testing.T) {
+	const b = ".1.3.6.1.4.1.12356.101.12.2.2.1."
+	walk := []gosnmp.SnmpPDU{
+		{Name: b + "2.5.1", Type: gosnmp.OctetString, Value: []byte("e2e-a")},
+		{Name: b + "2.6.1", Type: gosnmp.OctetString, Value: []byte("e2e-b")},
+		{Name: b + "3.5.1", Type: gosnmp.OctetString, Value: []byte("e2e-a")},
+		{Name: b + "3.6.1", Type: gosnmp.OctetString, Value: []byte("e2e-b")},
+		{Name: b + "4.5.1", Type: gosnmp.IPAddress, Value: "192.0.2.10"},
+		{Name: b + "4.6.1", Type: gosnmp.IPAddress, Value: "192.0.2.11"},
+		{Name: b + "20.5.1", Type: gosnmp.Integer, Value: 1},
+		{Name: b + "20.6.1", Type: gosnmp.Integer, Value: 1},
+	}
+	fg := snmp.GetVendorProfile("fortigate")
+	if fg == nil {
+		t.Fatal("fortigate profile not registered")
+	}
+	sink := pollWith(t, validDevice(), vpnFakeSNMP{vpn: fg.ParseVPNStatus(walk)})
+	if len(sink.vpnStatuses) != 2 {
+		t.Fatalf("rows sent = %d, want 2: %+v", len(sink.vpnStatuses), sink.vpnStatuses)
+	}
+	if len(sink.vpnInventories) != 1 {
+		t.Fatalf("inventories sent = %d, want 1", len(sink.vpnInventories))
+	}
+	got := append([]string(nil), sink.vpnInventories[0].Tunnels...)
+	sort.Strings(got)
+	if !reflect.DeepEqual(got, []string{"e2e-a", "e2e-b"}) {
+		t.Errorf("inventory tunnels = %v, want [e2e-a e2e-b]", got)
+	}
+}
+
+// readExecCapture loads a scrubbed FortiOS 7.6.8 exec-channel capture. The
+// raw text (CRLF, banner, glued and trailing prompts) is passed as-is: for a
+// LAB-FGT-02 hostname cleanOutput only trims lines and drops blank ones, which
+// ConfigBlockComplete and the parsers do themselves; internal/ssh drives the
+// same files through the exec channel and cleanOutput.
+func readExecCapture(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile("../../internal/ssh/testdata/" + name)
+	if err != nil {
+		t.Fatalf("read capture: %v", err)
+	}
+	return string(b)
+}
+
+// The real FortiOS 7.6.8 exec output makes an SSH inventory. Before 1.3.55
+// every such read was judged incomplete and no ssh_config inventory was sent.
+func TestSSHVPN_RealFortiOS76CapturesSendInventory(t *testing.T) {
+	c, sink := sshCollector()
+	c.sendVPNStatuses(validDevice(), readExecCapture(t, "fgt76-exec-phase1.txt"), readExecCapture(t, "fgt76-exec-phase2.txt"))
+	if len(sink.vpnInventories) != 1 {
+		t.Fatalf("inventories = %d, want 1", len(sink.vpnInventories))
+	}
+	inv := sink.vpnInventories[0]
+	if inv.Source != relay.VPNSourceSSHConfig || !reflect.DeepEqual(inv.Tunnels, []string{"e2e-a", "e2e-b"}) {
+		t.Errorf("inventory = %+v, want ssh_config [e2e-a e2e-b]", inv)
+	}
+	if len(sink.vpnStatuses) != 2 {
+		t.Fatalf("rows = %d, want 2", len(sink.vpnStatuses))
+	}
+	want := map[string][3]string{
+		"e2e-a": {"192.0.2.10", "10.255.1.0/24", "10.255.2.0/24"},
+		"e2e-b": {"192.0.2.11", "10.255.3.0/24", "10.255.4.0/24"},
+	}
+	for _, r := range sink.vpnStatuses {
+		w := want[r.TunnelName]
+		if r.RemoteIP != w[0] || r.LocalSubnet != w[1] || r.RemoteSubnet != w[2] || r.Phase1Name != r.TunnelName {
+			t.Errorf("row %s = %+v, want gw/local/remote %v", r.TunnelName, r, w)
+		}
+	}
+}
+
+// L6: the skip log names the condition that failed.
+func TestSSHInventorySkipReason(t *testing.T) {
+	scanErr := errors.New("token too long")
+	cases := []struct {
+		name       string
+		p1, p2     string
+		p1Err      error
+		p2Err      error
+		wantPrefix string
+	}{
+		{"complete", sshPhase1Complete, sshPhase2Complete, nil, nil, ""},
+		{"p1 parse error", sshPhase1Complete, sshPhase2Complete, scanErr, nil, "phase1 parse error: token too long"},
+		{"p2 parse error", sshPhase1Complete, sshPhase2Complete, nil, scanErr, "phase2 parse error: token too long"},
+		{"phase1 incomplete", "config vpn ipsec phase1-interface\nedit \"HQ\"", sshPhase2Complete, nil, nil, "phase1 output is not a complete config listing"},
+		{"phase2 incomplete", sshPhase1Complete, "Command fail. Return code -61", nil, nil, "phase2 output is not a complete config listing"},
+	}
+	for _, tc := range cases {
+		if got := sshInventorySkipReason(tc.p1, tc.p2, tc.p1Err, tc.p2Err); got != tc.wantPrefix {
+			t.Errorf("%s: reason = %q, want %q", tc.name, got, tc.wantPrefix)
+		}
+	}
 }

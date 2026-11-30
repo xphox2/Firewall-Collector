@@ -47,7 +47,7 @@ var (
 	lastHeartbeat   time.Time
 )
 
-const version = "1.3.54"
+const version = "1.3.55"
 
 // deviceSNMP is the subset of *snmp.SNMPClient that pollDevice uses. Declaring
 // it as an interface lets tests inject a fake client in place of a live SNMP
@@ -1862,15 +1862,31 @@ func (c *Collector) sendVPNStatuses(dev relay.DeviceInfo, phase1Output, phase2Ou
 	// complete — otherwise a truncated or failed read would claim that the
 	// tunnels it missed were deleted. An empty but complete config sends [].
 	// Sent after the rows' send was attempted, whatever its outcome.
-	if p1Err != nil || p2Err != nil ||
-		!ssh.ConfigBlockComplete(phase1Output, "vpn ipsec phase1-interface") ||
-		!ssh.ConfigBlockComplete(phase2Output, "vpn ipsec phase2-interface") {
-		log.Printf("[SSH] VPN inventory skipped for %s: phase1/phase2 output is not a complete config listing", dev.Name)
+	if reason := sshInventorySkipReason(phase1Output, phase2Output, p1Err, p2Err); reason != "" {
+		log.Printf("[SSH] VPN inventory skipped for %s: %s", dev.Name, reason)
 		return
 	}
 	if err := c.sink.SendVPNInventory(sshVPNInventory(dev.ID, now, statuses)); err != nil {
 		log.Printf("[SSH] Failed to send VPN inventory for %s: %v", dev.Name, err)
 	}
+}
+
+// sshInventorySkipReason names the first condition that keeps an SSH config
+// read from becoming a VPN inventory, or "" when the read is complete. The
+// log must say which one failed: a parse error and an incomplete listing need
+// different fixes.
+func sshInventorySkipReason(phase1Output, phase2Output string, p1Err, p2Err error) string {
+	switch {
+	case p1Err != nil:
+		return fmt.Sprintf("phase1 parse error: %v", p1Err)
+	case p2Err != nil:
+		return fmt.Sprintf("phase2 parse error: %v", p2Err)
+	case !ssh.ConfigBlockComplete(phase1Output, "vpn ipsec phase1-interface"):
+		return "phase1 output is not a complete config listing"
+	case !ssh.ConfigBlockComplete(phase2Output, "vpn ipsec phase2-interface"):
+		return "phase2 output is not a complete config listing"
+	}
+	return ""
 }
 
 // sshVPNInventory lists the phase2 names of one SSH config read, deduplicated

@@ -1113,41 +1113,91 @@ func ParseFreeBSDBridgeFDB(output string) []BridgeFDBEntryInfo {
 // output is complete only when:
 //   - it carries no FortiOS CLI error (`Command fail`, `Unknown action`);
 //   - the `config <section>` header line is present;
-//   - the depth never goes negative and first returns to 0 on the LAST line,
-//     which is `end` (nothing may follow the outermost block — a multi-VDOM
-//     `config vdom` wrapper closes on the last line too).
+//   - the depth never goes negative and returns to 0 exactly once, on an
+//     `end` (a multi-VDOM `config vdom` wrapper balances around the section
+//     and closes last);
+//   - nothing follows that outermost `end` except bare prompt lines equal to
+//     the prompt recorded from the header (below). With no recorded prompt,
+//     nothing may follow it.
 //
-// Lines before the first `config` (none are expected on an exec channel) do
-// not change the depth.
+// Real exec-channel output from FortiOS (7.6.8, captured) is framed: a
+// firmware banner, then the header with the CLI prompt GLUED to it
+// (`HOST (vdom) # config vpn ipsec phase1-interface`), then the block, then a
+// bare prompt line. cleanOutput strips the prompts only for FW-/FGT-/FG-
+// hostnames, and never the glued one. So the FIRST `config …` line may carry
+// a glued prompt P — only at depth 0, before any header and before any other
+// glued line, and only when P has the shape of a FortiOS prompt (a hostname,
+// optional parenthesised tags, then `#` or `$`; fortiPromptRegex), so neither
+// a config value nor banner text can pose as one. It records the prompt and
+// opens a block like any `config` line: the section header itself, or a
+// wrapper such as `config vdom` — so a wrapped listing cut off after its
+// first inner `end` still reads as incomplete. Lines before the first
+// `config` (the banner) do not change the depth.
 func ConfigBlockComplete(output, section string) bool {
 	if strings.Contains(output, "Command fail") || strings.Contains(output, "Unknown action") {
 		return false
 	}
 	header := "config " + section
-	var lines []string
-	for _, l := range strings.Split(output, "\n") {
-		if t := strings.TrimSpace(l); t != "" {
-			lines = append(lines, t)
+	sawHeader, closed, depth := false, false, 0
+	prompt := ""
+	for _, raw := range strings.Split(output, "\n") {
+		l := strings.TrimSpace(raw)
+		if l == "" {
+			continue
 		}
-	}
-	sawHeader, opened, depth := false, false, 0
-	for i, l := range lines {
+		if closed {
+			// Only the device's own prompt may follow the outermost block.
+			if prompt != "" && l == prompt {
+				continue
+			}
+			return false
+		}
 		switch {
 		case strings.HasPrefix(l, "config "):
 			if l == header {
 				sawHeader = true
 			}
 			depth++
-			opened = true
 		case l == "end":
 			depth--
 			if depth < 0 {
 				return false
 			}
-			if depth == 0 && i != len(lines)-1 {
-				return false // the outermost block closed before the output ended
+			if depth == 0 {
+				closed = true
+			}
+		case depth == 0 && !sawHeader && prompt == "":
+			if p, rest, ok := gluedPromptConfig(l); ok {
+				prompt = p
+				if rest == header {
+					sawHeader = true
+				}
+				depth++
 			}
 		}
 	}
-	return sawHeader && opened && depth == 0 && len(lines) > 0 && lines[len(lines)-1] == "end"
+	return sawHeader && closed
+}
+
+// fortiPromptRegex is the shape of a FortiOS CLI prompt as it is glued onto
+// exec-channel output: a hostname, optional parenthesised tags such as
+// `(Primary)`, `(Interim)`, `(root)` or `(global)`, then `#` or `$`.
+var fortiPromptRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(?:\s*\([^()\s]+\))*\s*[#$]$`)
+
+// gluedPromptConfig splits a line of the form `<prompt> config …` into the
+// prompt (trimmed) and the `config …` remainder. The prompt must match
+// fortiPromptRegex.
+func gluedPromptConfig(line string) (prompt, rest string, ok bool) {
+	for from := 0; from < len(line); {
+		j := strings.Index(line[from:], "config ")
+		if j < 0 {
+			return "", "", false
+		}
+		j += from
+		if p := strings.TrimSpace(line[:j]); p != "" && fortiPromptRegex.MatchString(p) {
+			return p, line[j:], true
+		}
+		from = j + 1
+	}
+	return "", "", false
 }

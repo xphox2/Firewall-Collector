@@ -1,0 +1,28 @@
+******WARNING: This firmware failed signature validation.******
+Fortinet cannot verify the authenticity of this firmware and therefore
+there may be a risk that the firmware contains code unknown to Fortinet.
+In short, Fortinet cannot validate the firmware and makes no warranties
+or representations concerning the firmware.
+
+LAB-FGT-02(Primary) (Interim)# config vpn ipsec phase1-interface
+    edit "e2e-a"
+        set interface "port1"
+        set peertype any
+        set net-device disable
+        set proposal aes256-sha256
+        set dhgrp 20 21
+        set remote-gw 192.0.2.10
+        set psksecret ENC REDACTED
+    next
+    edit "e2e-b"
+        set interface "port1"
+        set peertype any
+        set net-device disable
+        set proposal aes256-sha256
+        set dhgrp 20 21
+        set remote-gw 192.0.2.11
+        set psksecret ENC REDACTED
+    next
+end
+
+LAB-FGT-02(Primary) (Interim)# 
