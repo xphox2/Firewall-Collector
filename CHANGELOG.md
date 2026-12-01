@@ -15,8 +15,11 @@
     inventory got through. The inventory is now skipped when the failed batch
     carried a dial-up row. Without one it is still sent, so base-table
     deletions keep flowing.
-  Skipping only delays deletion evidence by a poll. A hard base-walk failure
-  still sends nothing, as before. No relay schema change (still v7).
+  A transient failure only delays deletion evidence by a poll. A device whose
+  dial-up walk fails on EVERY poll sends no SNMP inventory at all, so its
+  deleted tunnels fall back to the 3 h horizon (the pre-v7 behaviour) — the
+  safe direction; the skip is logged. A hard base-walk failure still sends
+  nothing, as before. No relay schema change (still v7).
 
 ## 1.3.55 - 2026-11-30
 
