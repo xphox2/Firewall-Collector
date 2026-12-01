@@ -569,13 +569,19 @@ func (s *SNMPClient) GetVPNStatus(vendor ...string) ([]relay.VPNStatus, error) {
 	if profile == nil {
 		return nil, fmt.Errorf("no vendor profile available")
 	}
+	return vpnStatusFromWalks(profile, s.client.WalkAll)
+}
 
+// vpnStatusFromWalks walks and parses the vendor's VPN tables through walk —
+// split from GetVPNStatus so the walk outcomes (a failed dial-up walk in
+// particular) can be tested without an SNMP agent.
+func vpnStatusFromWalks(profile VendorProfile, walk func(string) ([]gosnmp.SnmpPDU, error)) ([]relay.VPNStatus, error) {
 	var statuses []relay.VPNStatus
 
 	// Walk site-to-site (non-dial-up) tunnel table
 	baseOID := profile.VPNBaseOID()
 	if baseOID != "" {
-		pdus, err := s.client.WalkAll(baseOID)
+		pdus, err := walk(baseOID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to walk VPN tunnel table: %w", err)
 		}
@@ -587,7 +593,7 @@ func (s *SNMPClient) GetVPNStatus(vendor ...string) ([]relay.VPNStatus, error) {
 		// walk so, for a given ifIndex, the HC assignment overwrites the 32-bit
 		// one during parsing.
 		if baseOID == BaseOIDInterface {
-			if xPdus, xErr := s.client.WalkAll(BaseOIDIfXTable); xErr == nil {
+			if xPdus, xErr := walk(BaseOIDIfXTable); xErr == nil {
 				pdus = append(pdus, xPdus...)
 			}
 		}
@@ -595,11 +601,17 @@ func (s *SNMPClient) GetVPNStatus(vendor ...string) ([]relay.VPNStatus, error) {
 	}
 
 	// Walk dial-up tunnel table if vendor supports it (e.g. FortiGate hub-side IPSec)
+	var partial error
 	if dialupProvider, ok := profile.(DialupVPNProvider); ok {
 		dialupOID := dialupProvider.DialupVPNBaseOID()
 		if dialupOID != "" {
-			pdus, err := s.client.WalkAll(dialupOID)
-			if err == nil && len(pdus) > 0 {
+			pdus, err := walk(dialupOID)
+			if err != nil {
+				// The base rows are still good and still returned, but this
+				// poll cannot vouch for its dial-up sessions — see
+				// PartialVPNWalkError.
+				partial = &PartialVPNWalkError{Table: "dial-up", Err: err}
+			} else if len(pdus) > 0 {
 				statuses = append(statuses, dialupProvider.ParseDialupVPNStatus(pdus)...)
 			}
 		}
@@ -609,15 +621,38 @@ func (s *SNMPClient) GetVPNStatus(vendor ...string) ([]relay.VPNStatus, error) {
 	if sslProvider, ok := profile.(SSLVPNProvider); ok {
 		sslOID := sslProvider.SSLVPNBaseOID()
 		if sslOID != "" {
-			pdus, err := s.client.WalkAll(sslOID)
+			pdus, err := walk(sslOID)
 			if err == nil && len(pdus) > 0 {
 				statuses = append(statuses, sslProvider.ParseSSLVPNTunnels(pdus)...)
 			}
 		}
 	}
 
-	return statuses, nil
+	return statuses, partial
 }
+
+// PartialVPNWalkError is returned by GetVPNStatus WITH the rows when the base
+// tunnel table walked fine but the dial-up table walk failed. The rows are
+// complete for the base table and must still be sent; what the poll cannot do
+// is vouch for its dial-up sessions.
+//
+// That matters because the server ends a dial-up session (a peer that
+// disconnected) when the device's last two SNMP inventories were both taken
+// after the session's row: a connected peer's row always carries the poll's
+// own timestamp. Before this, a failed dial-up walk was swallowed, the
+// inventory still went out, and the poll read on the server as "every dial-up
+// peer was absent" — two such polls ended every live session on the device.
+// The caller therefore skips the inventory for a partial poll.
+type PartialVPNWalkError struct {
+	Table string
+	Err   error
+}
+
+func (e *PartialVPNWalkError) Error() string {
+	return fmt.Sprintf("VPN %s table walk failed (base table rows still valid): %v", e.Table, e.Err)
+}
+
+func (e *PartialVPNWalkError) Unwrap() error { return e.Err }
 
 // getOrCreateVPN returns the row for key k, creating it on first use. It is
 // generic over the key so the int-indexed vendor parsers and the FortiGate

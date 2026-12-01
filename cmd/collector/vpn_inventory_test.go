@@ -407,3 +407,50 @@ func TestSSHInventorySkipReason(t *testing.T) {
 		}
 	}
 }
+
+// A poll whose dial-up walk failed still sends its base rows, but NO inventory:
+// the server ends a dial-up session older than the device's last two SNMP
+// inventories, so an inventory from a poll that could not see the sessions
+// would end live ones (two such polls ended every session on the device).
+func TestPollVPN_PartialDialupWalkSendsRowsButNoInventory(t *testing.T) {
+	sink := pollWith(t, validDevice(), vpnFakeSNMP{
+		vpn:    []relay.VPNStatus{{TunnelName: "site-a", TunnelType: "ipsec", Status: "up"}},
+		vpnErr: &snmp.PartialVPNWalkError{Table: "dial-up", Err: errors.New("request timeout")},
+	})
+	if len(sink.vpnStatuses) != 1 {
+		t.Fatalf("rows sent = %d, want 1 — the base rows of a partial walk are still good", len(sink.vpnStatuses))
+	}
+	if len(sink.vpnInventories) != 0 {
+		t.Fatalf("inventories sent = %d, want 0 for a poll that could not see its dial-up sessions", len(sink.vpnInventories))
+	}
+}
+
+// A hard failure (the base walk) still sends nothing at all.
+func TestPollVPN_HardWalkErrorSendsNothing(t *testing.T) {
+	sink := pollWith(t, validDevice(), vpnFakeSNMP{
+		vpn:    []relay.VPNStatus{{TunnelName: "site-a", TunnelType: "ipsec"}},
+		vpnErr: errors.New("failed to walk VPN tunnel table: request timeout"),
+	})
+	if len(sink.vpnStatuses) != 0 || len(sink.vpnInventories) != 0 {
+		t.Fatalf("rows=%d inventories=%d, want 0/0", len(sink.vpnStatuses), len(sink.vpnInventories))
+	}
+}
+
+// When the rows' send fails while carrying dial-up sessions, the inventory
+// (never buffered) would reach the server without them and end those sessions.
+// It is skipped. Without a dial-up row the inventory still goes out (pinned by
+// TestVPNInventory_SentAfterRowsEvenWhenRowsFail), so deletions keep flowing.
+func TestPollVPN_RowsFailedWithDialupSkipsInventory(t *testing.T) {
+	sink := &orderSink{fakeSink: &fakeSink{}, vpnErr: errors.New("send VPN statuses returned status 503 (buffered)")}
+	f := vpnFakeSNMP{vpn: []relay.VPNStatus{
+		{TunnelName: "site-a", TunnelType: "ipsec"},
+		{TunnelName: "dialup-192.0.2.7", TunnelType: "ipsec-dialup", Status: "up"},
+	}}
+	c := newTestCollector(sink, func(string, int, string, string, *snmp.SNMPv3Config) (deviceSNMP, error) {
+		return f, nil
+	})
+	c.pollDevice(validDevice(), false)
+	if !reflect.DeepEqual(sink.calls, []string{"rows"}) {
+		t.Fatalf("send calls = %v, want [rows] — no inventory after a failed send that carried dial-up sessions", sink.calls)
+	}
+}

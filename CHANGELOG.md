@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.56 - 2026-11-30
+
+### Fixed
+- **FortiGate SNMP: a poll that cannot see its dial-up sessions no longer
+  sends a VPN inventory.** Server 0.11.473 ends a dial-up session (a peer that
+  disconnected) when the device's last two SNMP inventories were taken after
+  the session's row; a connected peer's row always carries the poll's own
+  timestamp. Two cases made a live session look absent:
+  - **A failed dial-up walk** was swallowed while the base walk and the
+    inventory still went out. `GetVPNStatus` now returns the base rows WITH a
+    `PartialVPNWalkError`; the rows are sent, the inventory is skipped.
+  - **A failed rows send** (buffered or dropped) while the never-buffered
+    inventory got through. The inventory is now skipped when the failed batch
+    carried a dial-up row. Without one it is still sent, so base-table
+    deletions keep flowing.
+  Skipping only delays deletion evidence by a poll. A hard base-walk failure
+  still sends nothing, as before. No relay schema change (still v7).
+
 ## 1.3.55 - 2026-11-30
 
 ### Fixed

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -47,7 +48,7 @@ var (
 	lastHeartbeat   time.Time
 )
 
-const version = "1.3.55"
+const version = "1.3.56"
 
 // deviceSNMP is the subset of *snmp.SNMPClient that pollDevice uses. Declaring
 // it as an interface lets tests inject a fake client in place of a live SNMP
@@ -1914,13 +1915,18 @@ func sshVPNInventory(deviceID uint, takenAt time.Time, rows []relay.VPNStatus) r
 // on a base-walk failure and nothing is sent then), including when the table
 // is empty — `sendMetric` would drop an empty result, so the rows and the
 // inventory are handled here instead. It is sent after the rows' send was
-// attempted, whatever its outcome: a row that spools carries this cycle's
-// timestamp and its name is in this cycle's list, so the server never treats
-// it as gone. Dial-up and SSL-VPN rows are session listings (a disconnected
-// peer simply vanishes), so they are never part of an inventory.
+// attempted, and normally whatever its outcome: a base-table row that spools
+// carries this cycle's timestamp and its name is in this cycle's list, so the
+// server never treats it as gone. Dial-up and SSL-VPN rows are session
+// listings (a disconnected peer simply vanishes), so they are never part of an
+// inventory — but the inventory's TIME is what the server uses to end a
+// dial-up session (one absent from two polls), so it is skipped for a poll
+// whose dial-up rows the server will not have: a failed dial-up walk, or a
+// failed rows send that carried dial-up sessions.
 func (c *Collector) pollVPN(client deviceSNMP, dev relay.DeviceInfo, vendor string, now time.Time) {
 	items, err := client.GetVPNStatus(vendor)
-	if err != nil {
+	var partial *snmp.PartialVPNWalkError
+	if err != nil && !errors.As(err, &partial) {
 		return
 	}
 	for i := range items {
@@ -1928,12 +1934,30 @@ func (c *Collector) pollVPN(client deviceSNMP, dev relay.DeviceInfo, vendor stri
 		items[i].Timestamp = now
 		items[i].Source = relay.VPNSourceSNMP
 	}
+	rowsFailed := false
 	if len(items) > 0 {
 		if serr := c.sink.SendVPNStatuses(items); serr != nil {
+			rowsFailed = true
 			log.Printf("[SNMP] Failed to send VPN statuses for %s: %v", dev.Name, serr)
 		}
 	}
 	if !isFortiGateVendor(vendor) {
+		return
+	}
+	// The server ends a dial-up SESSION whose row is older than the device's
+	// last two SNMP inventories (a connected peer's row always carries the
+	// poll's own timestamp). So an inventory must never go out for a poll whose
+	// dial-up rows the server does not have: not when the dial-up walk failed
+	// (every live session would read as absent), and not when the rows' send
+	// failed while carrying dial-up rows (they are buffered or dropped, and the
+	// inventory, never buffered, would arrive without them). Skipping only
+	// delays deletion evidence by a poll; sending would end live sessions.
+	if partial != nil {
+		log.Printf("[SNMP] VPN inventory skipped for %s: %v", dev.Name, partial)
+		return
+	}
+	if rowsFailed && hasDialupRow(items) {
+		log.Printf("[SNMP] VPN inventory skipped for %s: the VPN rows (with dial-up sessions) did not reach the server", dev.Name)
 		return
 	}
 	inv, ok := snmpVPNInventory(dev.ID, now, items)
@@ -1944,6 +1968,16 @@ func (c *Collector) pollVPN(client deviceSNMP, dev relay.DeviceInfo, vendor stri
 	if ierr := c.sink.SendVPNInventory(inv); ierr != nil {
 		log.Printf("[SNMP] Failed to send VPN inventory for %s: %v", dev.Name, ierr)
 	}
+}
+
+// hasDialupRow reports whether a poll's rows include a dial-up session.
+func hasDialupRow(rows []relay.VPNStatus) bool {
+	for _, r := range rows {
+		if r.TunnelType == "ipsec-dialup" {
+			return true
+		}
+	}
+	return false
 }
 
 // snmpVPNInventory builds the SNMP inventory from one cycle's rows: the names
